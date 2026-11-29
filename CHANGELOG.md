@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.10.0] - 2026-11-29
+
+### Added
+- **A sign-in page.** The page has its own sign-in screen instead of the browser's login pop-up. *Keep me signed in on this device* keeps the browser signed in for 30 days, across restarts of the bridge; without it, signing in lasts until 12 hours without use. *Settings → Device → Sign out* signs this browser out.
+- **The password never crosses the network.** The page works out a key from the password (PBKDF2-HMAC-SHA256, 10,000 rounds, its own random salt) and signs in by sending HMAC-SHA256 of that key and a one-time code from the bridge. Each code works once, for 2 minutes. Changing the password sends the new key wrapped with the old one, so someone watching the network can't read it. Before, the browser sent the password with every request (Basic auth, base64 over plain http).
+- **The bridge no longer stores the password.** Settings keep only the salt and the key. A password saved by 1.9.0 or older is turned into them on the first start of 1.10.0, then removed.
+- **Wrong passwords slow down.** After 5 wrong tries from one address, the next waits 30 s, doubling to 15 minutes. A right password, or an hour without a wrong one, resets it.
+- The sign-in uses an `HttpOnly`, `SameSite=Strict` cookie, which scripts can't read and other sites can't send. Up to 6 browsers can be signed in at once; a seventh signs out the one used least recently.
+- Host test `test/test_auth.cpp` (SHA-256, HMAC and PBKDF2 against FIPS 180-2, RFC 4231 and RFC 7914, plus the sign-in, challenges, sessions and lockout), run in CI.
+
+### Changed
+- **Sign in once after updating.** The old browser login doesn't carry over. Your password is the same.
+- Changing the password signs every other browser out; the browser that changed it stays signed in. Signing out or changing the password also reconnects every page's live updates with a new token.
+- Firmware upload from the page needs a signed-in browser (it needed the password before).
+- The page can't be shown in a frame on another site (`X-Frame-Options: DENY` and `frame-ancestors 'none'`).
+
+### Removed
+- **PlatformIO/espota network updates** and the `hw395_ota` environment. espota sent the update without encryption, checked by the password in a weak digest, and needed the password stored as plain text. Update from the page instead (*Settings → Firmware*), or over USB.
+
 ## [1.9.0] - 2026-11-24
 
 ### Added
