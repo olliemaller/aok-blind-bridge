@@ -15,6 +15,7 @@
 - Changing the password signs every other browser out; the browser that changed it stays signed in. Signing out or changing the password also reconnects every page's live updates with a new token.
 - Firmware upload from the page needs a signed-in browser (it needed the password before).
 - The page can't be shown in a frame on another site (`X-Frame-Options: DENY` and `frame-ancestors 'none'`).
+- The sign-in screen is black and white: a black *Sign in* button and logo in light mode, white in dark mode, with a grey focus ring.
 
 ### Removed
 - **PlatformIO/espota network updates** and the `hw395_ota` environment. espota sent the update without encryption, checked by the password in a weak digest, and needed the password stored as plain text. Update from the page instead (*Settings → Firmware*), or over USB.
