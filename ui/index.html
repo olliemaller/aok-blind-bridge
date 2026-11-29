@@ -3,39 +3,40 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <title>Blinds</title>
 <style>
 :root{
-  --bg:#f6f7f9;--panel:#fff;--panel2:#f1f3f6;--line:#e3e6eb;--line2:#d3d8df;
-  --text:#14171c;--text2:#59606b;--text3:#8a919c;
-  --acc:#1f6feb;--acc-bg:#e8f0fe;--acc-text:#1553b6;
+  --bg:#ffffff;--panel:#fff;--panel2:#f4f4f5;--line:#e4e4e7;--line2:#d4d4d8;
+  --text:#0a0a0a;--text2:#52525b;--text3:#63636b;
+  --acc:#0a0a0a;--acc-bg:#f4f4f5;--acc-text:#0a0a0a;
   --ink:#0a0a0a;--on-ink:#fff;--ring:#52525b;
-  --ok:#1a7f4b;--ok-bg:#e6f4ec;--warn:#9a6100;--warn-bg:#fdf3e1;--bad:#c42b2b;--bad-bg:#fcebeb;
-  --fabric:#c9ced6;--fabric-edge:#9aa2ad;--glass:#e9f2fb;--frame:#7d8590;
-  --shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.05);
-  --r:12px;--r-sm:8px;
-  --font:-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --ok:#157a3a;--ok-bg:#e8f6ed;--warn:#8a5300;--warn-bg:#fdf1d8;--bad:#c0262d;--bad-bg:#fdecec;
+  --fabric:#c9c9ce;--fabric-edge:#8e8e96;--glass:#f4f4f5;--frame:#63636b;
+  --shadow:0 1px 2px rgba(0,0,0,.05);
+  --r:14px;--r-sm:10px;
+  --font:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   --mono:ui-monospace,SFMono-Regular,"Cascadia Mono",Consolas,"Liberation Mono",monospace;
 }
 @media (prefers-color-scheme:dark){:root{
-  --bg:#101214;--panel:#181b1f;--panel2:#1f2328;--line:#2a2f36;--line2:#363c45;
-  --text:#eceef1;--text2:#a4abb5;--text3:#757d88;
-  --acc:#4c8dff;--acc-bg:#16243b;--acc-text:#9cc0ff;
+  --bg:#000;--panel:#0e0e10;--panel2:#18181b;--line:#26262b;--line2:#34343a;
+  --text:#fff;--text2:#a1a1aa;--text3:#8e8e98;
+  --acc:#fff;--acc-bg:#232327;--acc-text:#fff;
   --ink:#fff;--on-ink:#0a0a0a;--ring:#d4d4d8;
-  --ok:#4ac684;--ok-bg:#12291d;--warn:#e5ad4a;--warn-bg:#2d2312;--bad:#f07070;--bad-bg:#331717;
-  --fabric:#59616c;--fabric-edge:#7a8390;--glass:#1d2a38;--frame:#8b939e;
+  --ok:#4ade80;--ok-bg:#0d2617;--warn:#fbbf24;--warn-bg:#2b2008;--bad:#ff8585;--bad-bg:#341315;
+  --fabric:#52525b;--fabric-edge:#71717a;--glass:#18181b;--frame:#8e8e98;
   --shadow:none;
 }}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--font);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
 button,input,select{font:inherit;color:inherit}
+:root{color-scheme:light dark}
 h2{font-size:15px;font-weight:600;margin:0}
 h3{font-size:13px;font-weight:600;margin:0}
 p{margin:0}
-a{color:var(--acc)}
+a{color:var(--text);text-decoration:underline;text-underline-offset:2px}
 a.btn{text-decoration:none;color:inherit}
 .muted{color:var(--text2)}.faint{color:var(--text3)}.small{font-size:12.5px}
 .mono{font-family:var(--mono);font-size:12px}
@@ -92,7 +93,7 @@ section{display:none}section.on{display:block}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:36px;padding:0 14px;border-radius:var(--r-sm);border:1px solid var(--line2);background:var(--panel);cursor:pointer;font-weight:500;white-space:nowrap}
 .btn:hover{background:var(--panel2)}
 .btn:disabled{opacity:.5;cursor:default}
-.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.pri{background:var(--ink);border-color:var(--ink);color:var(--on-ink)}
 .btn.pri:hover{filter:brightness(1.07)}
 .btn.dng{color:var(--bad)}
 .btn.sm{height:30px;padding:0 10px;font-size:13px}
@@ -104,14 +105,15 @@ section{display:none}section.on{display:block}
 .field{display:grid;gap:5px;margin-bottom:12px}
 .field>span{font-size:12.5px;color:var(--text2);font-weight:500}
 .field>small{font-size:12px;color:var(--text3)}
-input[type=text],input[type=password],input[type=number],select{width:100%;height:36px;padding:0 10px;border-radius:var(--r-sm);border:1px solid var(--line2);background:var(--panel)}
-input:focus,select:focus{outline:2px solid var(--acc-bg);border-color:var(--acc)}
+input[type=text],input[type=password],input[type=number],input[type=time],select{width:100%;height:36px;padding:0 10px;border-radius:var(--r-sm);border:1px solid var(--line2);background:var(--panel)}
+input:focus,select:focus{outline:2px solid var(--ring);outline-offset:-1px;border-color:var(--ring)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
 .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:0 12px}
 .switch{display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none}
 .switch input{appearance:none;width:36px;height:20px;border-radius:10px;background:var(--line2);position:relative;cursor:pointer;flex:none;margin:0;transition:background .15s}
 .switch input::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
-.switch input:checked{background:var(--acc)}
+.switch input:checked{background:var(--ink)}
+.switch input:checked::after{background:var(--on-ink)}
 .switch input:checked::after{transform:translateX(16px)}
 
 .banner{display:flex;gap:12px;align-items:center;padding:12px 14px;border-radius:var(--r);border:1px solid;font-size:13.5px}
@@ -180,7 +182,7 @@ input[type=range]{flex:1;min-width:0;accent-color:var(--acc);height:28px;margin:
 .steps li.now .n{border-color:var(--acc);color:var(--acc)}
 .chans{display:grid;grid-template-columns:repeat(8,1fr);gap:6px}
 .chan{height:34px;border-radius:var(--r-sm);border:1px solid var(--line2);background:var(--panel);cursor:pointer;font-weight:500;font-size:13px;position:relative}
-.chan.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.chan.on{background:var(--ink);border-color:var(--ink);color:var(--on-ink)}
 .chan.seen:not(.on)::after{content:"";position:absolute;top:4px;right:4px;width:5px;height:5px;border-radius:50%;background:var(--ok)}
 .chan:disabled{cursor:default}
 .chmap{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
@@ -283,7 +285,7 @@ details summary{cursor:pointer;color:var(--text2);font-weight:500;font-size:13px
 <header>
   <div class="top">
     <div class="brand">
-      <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="var(--acc)"/><rect x="8" y="7" width="14" height="2.2" rx="1" fill="#fff"/><rect x="9" y="9" width="12" height="9" fill="#fff" opacity=".85"/><rect x="9" y="18" width="12" height="1.6" rx=".8" fill="#fff"/><rect x="8" y="22" width="14" height="1.4" rx=".7" fill="#fff" opacity=".6"/></svg>
+      <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="var(--ink)"/><rect x="8" y="7" width="14" height="2.2" rx="1" fill="var(--on-ink)"/><rect x="9" y="9" width="12" height="9" fill="var(--on-ink)" opacity=".85"/><rect x="9" y="18" width="12" height="1.6" rx=".8" fill="var(--on-ink)"/><rect x="8" y="22" width="14" height="1.4" rx=".7" fill="var(--on-ink)" opacity=".6"/></svg>
       <div><b id="brandName">Blinds</b><span id="devname">Bridge</span></div>
     </div>
     <div class="pills">
@@ -1001,7 +1003,7 @@ function drawRemote(){
   const seen=chList(r.seen),used={};
   S.blinds.forEach(b=>chList(b.channels).forEach(c=>(used[c]=used[c]||[]).push(b.name)));
   const chans=[...new Set([...seen,...Object.keys(used).map(Number)])].sort((a,b)=>a-b);
-  $('chIntro').textContent=!learned?'Learn the remote to see its channels here.':chans.length?'Each channel on your remote and the blind it controls. Channels with a blue number have been used on the remote.':'Use each channel on the remote once and it shows up here.';
+  $('chIntro').textContent=!learned?'Learn the remote to see its channels here.':chans.length?'Each channel on your remote and the blind it controls. Channels with a shaded number have been used on the remote.':'Use each channel on the remote once and it shows up here.';
   $('chMap').innerHTML=chans.map(c=>`<div class="chm ${seen.includes(c)?'seen':''}"><b>${c}</b><span class="${used[c]?'':'faint'}" title="${esc((used[c]||[]).join(', '))}">${used[c]?esc(used[c].join(', ')):'No blind yet'}</span></div>`).join('');
   const missing=seen.filter(c=>!used[c]);
   $('chAdd').innerHTML=missing.length?banner('info','info',`Channel${missing.length>1?'s':''} <b>${missing.join(', ')}</b> ${missing.length>1?'have':'has'} no blind yet.`,'Add blind'+(missing.length>1?'s':''),'addMissing()'):'';

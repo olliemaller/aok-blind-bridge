@@ -35,7 +35,7 @@
 #include "somfy_rts.h"
 #include "web_ui_gz.h"
 
-#define FW_VERSION "1.10.0"
+#define FW_VERSION "1.10.1"
 #define PROJECT_URL "https://github.com/olliemaller/aok-blind-bridge"
 
 // HW-395 / ESP32 DevKit defaults (VSPI). Change in the web UI under Radio if wired differently.
@@ -2845,6 +2845,7 @@ void handleLog() {
 }
 
 bool updateAllowed = false;  // set at the start of an upload once it has passed the checks
+size_t updateSeen = 0;      // bytes of this upload received so far (Update.progress() only moves per 4 KB flash write)
 
 void handleUpdateDone() {
   if (!authed()) return;
@@ -2861,6 +2862,7 @@ void handleUpdateUpload() {
     updateAllowed = web.header("X-Bridge") == "1" && hostAllowed(web.hostHeader()) && sessionValid();
     if (!updateAllowed) { LOGW("Refused a firmware upload: it needs an admin password and a signed-in browser on the bridge's own page"); return; }
     LOGI("Firmware upload started: %s", up.filename.c_str());
+    updateSeen = 0;
     rxStop();
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       LOGE("Firmware update can't start: %s", Update.errorString());
@@ -2871,13 +2873,16 @@ void handleUpdateUpload() {
   }
   if (!updateAllowed) return;
   if (up.status == UPLOAD_FILE_WRITE) {
-    if (Update.progress() == 0 && up.currentSize && up.buf[0] != 0xE9) {  // ESP32 app images start with 0xE9
+    // Only the file's first byte is checked: ESP32 app images start with 0xE9. Update.progress() can't be
+    // used for this, as it stays 0 until 4 KB are buffered, so the second 1.4 KB chunk was checked too.
+    if (updateSeen == 0 && up.currentSize && up.buf[0] != 0xE9) {
       LOGE("That file isn't ESP32 firmware (use the .bin from the release, not the -full or -factory image)");
       Update.abort();
       updateAllowed = false;
       rxStart();
       return;
     }
+    updateSeen += up.currentSize;
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
       LOGE("Firmware write failed: %s", Update.errorString());
       Update.abort();
