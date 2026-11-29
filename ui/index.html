@@ -11,6 +11,7 @@
   --bg:#f6f7f9;--panel:#fff;--panel2:#f1f3f6;--line:#e3e6eb;--line2:#d3d8df;
   --text:#14171c;--text2:#59606b;--text3:#8a919c;
   --acc:#1f6feb;--acc-bg:#e8f0fe;--acc-text:#1553b6;
+  --ink:#0a0a0a;--on-ink:#fff;--ring:#52525b;
   --ok:#1a7f4b;--ok-bg:#e6f4ec;--warn:#9a6100;--warn-bg:#fdf3e1;--bad:#c42b2b;--bad-bg:#fcebeb;
   --fabric:#c9ced6;--fabric-edge:#9aa2ad;--glass:#e9f2fb;--frame:#7d8590;
   --shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.05);
@@ -22,6 +23,7 @@
   --bg:#101214;--panel:#181b1f;--panel2:#1f2328;--line:#2a2f36;--line2:#363c45;
   --text:#eceef1;--text2:#a4abb5;--text3:#757d88;
   --acc:#4c8dff;--acc-bg:#16243b;--acc-text:#9cc0ff;
+  --ink:#fff;--on-ink:#0a0a0a;--ring:#d4d4d8;
   --ok:#4ac684;--ok-bg:#12291d;--warn:#e5ad4a;--warn-bg:#2d2312;--bad:#f07070;--bad-bg:#331717;
   --fabric:#59616c;--fabric-edge:#7a8390;--glass:#1d2a38;--frame:#8b939e;
   --shadow:none;
@@ -68,10 +70,12 @@ body.locked #login{display:flex}
 .login label.lf{display:block;margin-bottom:14px}
 .login label.lf span{display:block;font-size:12.5px;font-weight:500;color:var(--text2);margin-bottom:6px}
 .login input[type=password]{width:100%;height:40px;padding:0 12px;border:1px solid var(--line2);border-radius:var(--r-sm);background:var(--panel);font-size:16px}
-.login input[type=password]:focus{outline:2px solid var(--acc);outline-offset:-1px;border-color:var(--acc)}
+.login input[type=password]:focus{outline:2px solid var(--ring);outline-offset:-1px;border-color:var(--ring)}
 .login .keep{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text2);margin-bottom:18px;cursor:pointer}
-.login .keep input{width:16px;height:16px;margin:0;accent-color:var(--acc)}
-.login button{width:100%;height:40px;border:0;border-radius:var(--r-sm);background:var(--acc);color:#fff;font-weight:600;cursor:pointer}
+.login .keep input{width:16px;height:16px;margin:0;accent-color:var(--ink)}
+.login button{width:100%;height:40px;border:0;border-radius:var(--r-sm);background:var(--ink);color:var(--on-ink);font-weight:600;cursor:pointer}
+.login button:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+.login input::selection{background:var(--ring);color:var(--on-ink)}
 .login button:disabled{opacity:.6;cursor:default}
 .login .lerr{min-height:20px;margin-top:12px;font-size:13px;color:var(--bad)}
 .login .lnote{margin-top:16px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--text3)}
@@ -264,7 +268,7 @@ details summary{cursor:pointer;color:var(--text2);font-weight:500;font-size:13px
 <div id="login">
   <form class="login" id="loginForm" autocomplete="on" onsubmit="signIn(event)">
     <div class="lhd">
-      <svg width="36" height="36" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="var(--acc)"/><rect x="8" y="7" width="14" height="2.2" rx="1" fill="#fff"/><rect x="9" y="9" width="12" height="9" fill="#fff" opacity=".85"/><rect x="9" y="18" width="12" height="1.6" rx=".8" fill="#fff"/><rect x="8" y="22" width="14" height="1.4" rx=".7" fill="#fff" opacity=".6"/></svg>
+      <svg width="36" height="36" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="var(--ink)"/><rect x="8" y="7" width="14" height="2.2" rx="1" fill="var(--on-ink)"/><rect x="9" y="9" width="12" height="9" fill="var(--on-ink)" opacity=".85"/><rect x="9" y="18" width="12" height="1.6" rx=".8" fill="var(--on-ink)"/><rect x="8" y="22" width="14" height="1.4" rx=".7" fill="var(--on-ink)" opacity=".6"/></svg>
       <div><b id="loginBrand">Blinds</b><span id="loginHost">Sign in to continue</span></div>
     </div>
     <input class="vh" type="text" name="username" autocomplete="username" value="admin" tabindex="-1" aria-hidden="true">
