@@ -58,6 +58,24 @@ nav button.on{color:var(--text);border-bottom-color:var(--acc)}
 nav .badge{display:inline-block;min-width:16px;height:16px;line-height:16px;padding:0 4px;margin-left:5px;border-radius:8px;background:var(--warn-bg);color:var(--warn);font-size:11px;text-align:center}
 
 main{max-width:1040px;margin:0 auto;padding:16px 16px 96px}
+body.locked header,body.locked main{display:none}
+#login{display:none;min-height:100vh;min-height:100dvh;align-items:center;justify-content:center;padding:24px 16px}
+body.locked #login{display:flex}
+.login{width:100%;max-width:360px;background:var(--panel);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:28px 24px 24px}
+.login .lhd{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.login .lhd b{display:block;font-size:16px;font-weight:600;letter-spacing:-.01em}
+.login .lhd span{display:block;font-size:12.5px;color:var(--text3)}
+.login label.lf{display:block;margin-bottom:14px}
+.login label.lf span{display:block;font-size:12.5px;font-weight:500;color:var(--text2);margin-bottom:6px}
+.login input[type=password]{width:100%;height:40px;padding:0 12px;border:1px solid var(--line2);border-radius:var(--r-sm);background:var(--panel);font-size:16px}
+.login input[type=password]:focus{outline:2px solid var(--acc);outline-offset:-1px;border-color:var(--acc)}
+.login .keep{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text2);margin-bottom:18px;cursor:pointer}
+.login .keep input{width:16px;height:16px;margin:0;accent-color:var(--acc)}
+.login button{width:100%;height:40px;border:0;border-radius:var(--r-sm);background:var(--acc);color:#fff;font-weight:600;cursor:pointer}
+.login button:disabled{opacity:.6;cursor:default}
+.login .lerr{min-height:20px;margin-top:12px;font-size:13px;color:var(--bad)}
+.login .lnote{margin-top:16px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--text3)}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 section{display:none}section.on{display:block}
 .stack{display:grid;gap:12px}
 .cols{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));align-items:start}
@@ -242,6 +260,21 @@ details summary{cursor:pointer;color:var(--text2);font-weight:500;font-size:13px
     <symbol id="i-blind" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 7h17M6 10h12M6 13h12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
   </defs>
 </svg>
+
+<div id="login">
+  <form class="login" id="loginForm" autocomplete="on" onsubmit="signIn(event)">
+    <div class="lhd">
+      <svg width="36" height="36" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="var(--acc)"/><rect x="8" y="7" width="14" height="2.2" rx="1" fill="#fff"/><rect x="9" y="9" width="12" height="9" fill="#fff" opacity=".85"/><rect x="9" y="18" width="12" height="1.6" rx=".8" fill="#fff"/><rect x="8" y="22" width="14" height="1.4" rx=".7" fill="#fff" opacity=".6"/></svg>
+      <div><b id="loginBrand">Blinds</b><span id="loginHost">Sign in to continue</span></div>
+    </div>
+    <input class="vh" type="text" name="username" autocomplete="username" value="admin" tabindex="-1" aria-hidden="true">
+    <label class="lf"><span>Admin password</span><input type="password" id="loginPass" name="password" autocomplete="current-password" required></label>
+    <label class="keep"><input type="checkbox" id="loginKeep">Keep me signed in on this device</label>
+    <button type="submit" id="loginBtn">Sign in</button>
+    <div class="lerr" id="loginErr" role="alert" aria-live="assertive"></div>
+    <p class="lnote">The password never leaves this browser: it proves it knows it with a one-time code from the bridge. Forgotten it? Erase the bridge from the web installer, set it up again and restore a backup.</p>
+  </form>
+</div>
 
 <header>
   <div class="top">
@@ -518,7 +551,7 @@ details summary{cursor:pointer;color:var(--text2);font-weight:500;font-size:13px
             <div class="field"><span>Blind brand</span><input type="text" id="n_brand" maxlength="24" placeholder="A-OK"><small>Shown in the title, the setup Wi-Fi name and Home Assistant.</small></div>
             <div class="field"><span>Time zone</span><select id="n_tz"></select><small>For log and calibration times.</small></div>
             <div class="field"><span>Device name</span><input type="text" id="n_hostname" spellcheck="false"><small id="hostHint"></small></div>
-            <div class="field"><span>Admin password</span><input type="password" id="n_admin" placeholder="None" autocomplete="new-password"><small>User name is <span class="mono">admin</span>. Leave blank to keep the current one.</small></div>
+            <div class="field"><span>Admin password</span><input type="password" id="n_admin" placeholder="None" autocomplete="new-password"><small>At least 8 characters. Leave blank to keep the current one.</small></div>
             <div class="field" id="adminCurRow" style="display:none"><span>Current admin password</span><input type="password" id="n_admin_cur" autocomplete="current-password"><small>Needed to change or remove the password.</small></div>
           </div>
           <div id="adminRows" style="display:none">
@@ -528,7 +561,7 @@ details summary{cursor:pointer;color:var(--text2);font-weight:500;font-size:13px
             </div>
             <label class="switch" style="margin-bottom:12px"><input type="checkbox" id="n_resync_through"><span><b style="font-weight:600">Re-sync through an end stop</b><br><span class="muted small">When a re-sync is due and the next move is part way, the blind goes to the nearer end first, then on to the position. Off by default, because you see it take the long way.</span></span></label>
           </div>
-          <div class="btns"><button class="btn pri" onclick="saveNet('device')">Save</button><button class="btn ghost dng" id="adminClear" style="display:none" onclick="clearPass()">Remove password</button></div>
+          <div class="btns"><button class="btn pri" onclick="saveNet('device')">Save</button><button class="btn" id="signOutBtn" style="display:none" onclick="signOut()">Sign out</button><button class="btn ghost dng" id="adminClear" style="display:none" onclick="clearPass()">Remove password</button></div>
         </div>
       </div>
     </div>
@@ -599,11 +632,124 @@ async function api(url,body){
   try{
     const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Bridge':'1'},body:JSON.stringify(body||{})});
     const j=await r.json().catch(()=>({}));
+    if(r.status==401&&j.login){showLogin();return null}
     if(!r.ok||j.ok===false){toast(cap(j.error||('Error '+r.status)),true);return null}
     refresh(true);return j;
   }catch(e){toast('The bridge is not responding',true);return null}
 }
 const cap=s=>s?s[0].toUpperCase()+s.slice(1):s;
+
+/* ---------- sign-in ----------
+   Same maths as include/aok_auth.h. The page is served over plain http, where browsers
+   don't offer crypto.subtle, so SHA-256, HMAC and PBKDF2 are written out here.
+   key = PBKDF2-HMAC-SHA256(password, salt, 10000); the bridge keeps only salt and key.
+   Signing in sends HMAC(key, one-time nonce), never the password or the key. */
+const AUTH_ITER=10000;
+const SHA_K=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+const SHA_W=new Uint32Array(64);
+function shaBlock(h,p){
+  const w=SHA_W,K=SHA_K;
+  for(let k=0;k<16;k++)w[k]=p[4*k]<<24|p[4*k+1]<<16|p[4*k+2]<<8|p[4*k+3];
+  for(let k=16;k<64;k++){const x=w[k-15],y=w[k-2];
+    w[k]=w[k-16]+((x>>>7|x<<25)^(x>>>18|x<<14)^(x>>>3))+w[k-7]+((y>>>17|y<<15)^(y>>>19|y<<13)^(y>>>10))}
+  let a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+  for(let k=0;k<64;k++){
+    const t1=(hh+((e>>>6|e<<26)^(e>>>11|e<<21)^(e>>>25|e<<7))+((e&f)^(~e&g))+K[k]+w[k])|0;
+    const t2=(((a>>>2|a<<30)^(a>>>13|a<<19)^(a>>>22|a<<10))+((a&b)^(a&c)^(b&c)))|0;
+    hh=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0}
+  h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+}
+const shaNew=()=>({h:Uint32Array.of(0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19),b:new Uint8Array(64),n:0,len:0});
+const shaCopy=s=>({h:s.h.slice(),b:s.b.slice(),n:s.n,len:s.len});
+function shaUpdate(s,d){
+  for(let i=0;i<d.length;){const t=Math.min(64-s.n,d.length-i);s.b.set(d.subarray(i,i+t),s.n);s.n+=t;i+=t;s.len+=t;if(s.n==64){shaBlock(s.h,s.b);s.n=0}}
+  return s;
+}
+function shaFinal(s){
+  const b=s.b,bits=s.len*8;b[s.n++]=0x80;
+  if(s.n>56){b.fill(0,s.n);shaBlock(s.h,b);s.n=0}
+  b.fill(0,s.n,56);const hi=Math.floor(bits/4294967296),lo=bits>>>0;
+  b[56]=hi>>>24;b[57]=hi>>>16;b[58]=hi>>>8;b[59]=hi;b[60]=lo>>>24;b[61]=lo>>>16;b[62]=lo>>>8;b[63]=lo;shaBlock(s.h,b);
+  const o=new Uint8Array(32);for(let k=0;k<8;k++){o[4*k]=s.h[k]>>>24;o[4*k+1]=s.h[k]>>>16;o[4*k+2]=s.h[k]>>>8;o[4*k+3]=s.h[k]}
+  return o;
+}
+const sha256=d=>shaFinal(shaUpdate(shaNew(),d));
+function hmacKey(key){
+  const k=new Uint8Array(64);k.set(key.length>64?sha256(key):key);
+  return {i:shaUpdate(shaNew(),k.map(x=>x^0x36)),o:shaUpdate(shaNew(),k.map(x=>x^0x5c))};
+}
+const hmacWith=(hk,m)=>shaFinal(shaUpdate(shaCopy(hk.o),shaFinal(shaUpdate(shaCopy(hk.i),m))));
+const hmac=(key,m)=>hmacWith(hmacKey(key),m);
+function pbkdf2(pass,salt,iter){
+  const hk=hmacKey(pass),first=new Uint8Array(salt.length+4);first.set(salt);first[salt.length+3]=1;
+  let u=hmacWith(hk,first);const out=u.slice();
+  for(let i=1;i<iter;i++){u=hmacWith(hk,u);for(let k=0;k<32;k++)out[k]^=u[k]}
+  return out;
+}
+const utf8=t=>new TextEncoder().encode(t);
+const toHex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+const fromHex=h=>Uint8Array.from(h.match(/../g)||[],x=>parseInt(x,16));
+const passKey=(pw,salt)=>pbkdf2(utf8(pw.normalize('NFC')),salt,AUTH_ITER);
+const pause=()=>new Promise(r=>setTimeout(r,30));  // lets the button show "Checking…" before the maths
+// A proof of the current password for a fresh one-time challenge from the bridge.
+async function challenge(pw){
+  const g=await (await fetch('/api/login',{cache:'no-store'})).json();
+  if(!g.admin_set||!g.nonce)throw new Error('no password');
+  if(g.iterations!==AUTH_ITER)throw new Error('reload the page: the firmware changed');
+  await pause();
+  const key=passKey(pw,fromHex(g.salt));
+  return {key,nonce:g.nonce,proof:toHex(hmac(key,utf8(g.nonce)))};
+}
+// a new password for /api/network: salt and key for the first one; with the current one, the
+// new key wrapped so only the bridge (which has the old key) can unwrap it
+async function newPassFields(pw,cur){
+  const salt=crypto.getRandomValues(new Uint8Array(16));
+  if(!cur){await pause();return {admin_salt:toHex(salt),admin_key:toHex(passKey(pw,salt))}}
+  const c=await challenge(cur),nk=passKey(pw,salt),pad=hmac(c.key,utf8('rekey:'+c.nonce));
+  return {admin_salt:toHex(salt),admin_wrapped:toHex(nk.map((x,k)=>x^pad[k])),admin_nonce:c.nonce,admin_proof:c.proof};
+}
+
+let locked=false,loginTimer=null;
+function showLogin(){
+  if(locked)return;locked=true;
+  clearTimeout(polling);if(ws){try{ws.close()}catch(e){}}
+  document.body.classList.add('locked');
+  const brand=b=>{$('loginBrand').textContent=(b||'A-OK')+' Blinds';document.title='Sign in · '+(b||'A-OK')+' Blinds'};
+  brand(S&&S.brand);if(!S)fetch('/api/login',{cache:'no-store'}).then(r=>r.json()).then(j=>brand(j.brand)).catch(()=>{});
+  $('loginHost').textContent='Sign in to '+location.hostname;
+  $('loginErr').textContent='';$('loginBtn').disabled=false;$('loginBtn').textContent='Sign in';
+  setTimeout(()=>$('loginPass').focus(),30);
+}
+function loginWait(s){
+  clearInterval(loginTimer);const btn=$('loginBtn'),end=Date.now()+s*1000;btn.disabled=true;
+  const tick=()=>{const left=Math.ceil((end-Date.now())/1000);
+    if(left<=0){clearInterval(loginTimer);btn.disabled=false;btn.textContent='Sign in';$('loginErr').textContent='';return}
+    btn.textContent='Try again in '+(left>=60?Math.ceil(left/60)+' min':left+' s')};
+  tick();loginTimer=setInterval(tick,1000);
+}
+async function signIn(ev){
+  ev.preventDefault();
+  const pw=$('loginPass').value,btn=$('loginBtn'),err=$('loginErr');
+  if(!pw){err.textContent='Type the admin password.';return}
+  btn.disabled=true;btn.textContent='Checking…';err.textContent='';
+  try{
+    const c=await challenge(pw);
+    const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Bridge':'1'},body:JSON.stringify({nonce:c.nonce,proof:c.proof,remember:$('loginKeep').checked})});
+    const j=await r.json().catch(()=>({}));
+    if(r.ok&&j.ok){
+      $('loginPass').value='';locked=false;document.body.classList.remove('locked');
+      fullRev=-1;wsTried=0;go(tab);refresh(true);return;
+    }
+    err.textContent=r.status==429?'Too many wrong passwords.':cap(j.error||'Sign-in failed')+'.';
+    if(j.retry_after){loginWait(j.retry_after);return}
+    if(r.status==401&&j.error=='wrong password'){$('loginPass').select()}
+  }catch(e){err.textContent=e.message=='no password'?'This bridge has no admin password now. Reload the page.':'The bridge is not responding.'}
+  btn.disabled=false;btn.textContent='Sign in';
+}
+async function signOut(){
+  try{await fetch('/api/logout',{method:'POST',headers:{'X-Bridge':'1'}})}catch(e){}
+  showLogin();
+}
 const cmd=(id,c)=>api('/api/command',{id,cmd:String(c)});
 const secs=ms=>(ms/1000).toFixed(1);
 function clock(t){if(!t)return '';const d=new Date(t*1000),n=new Date();const time=d.toLocaleTimeString('en-AU',{hour:'numeric',minute:'2-digit'});return d.toDateString()==n.toDateString()?time:d.toLocaleDateString('en-AU',{day:'numeric',month:'short'})+', '+time}
@@ -650,10 +796,11 @@ function liveConnect(){
   ws.onclose=ws.onerror=()=>{wsOk=false;ws=null};
 }
 async function refresh(now){
-  if(busy)return;busy=true;
+  if(busy||locked)return;busy=true;
   try{
     // light poll; the full state (frames, calibration log) only when something in it changed
     let r=await fetch('/api/state?lite=1',{cache:'no-store'});
+    if(r.status==401){busy=false;showLogin();return}
     if(r.ok){
       let j=await r.json();if(j.ws_token)wsToken=j.ws_token;
       if(j.rev!==fullRev){const f=await fetch('/api/state',{cache:'no-store'});if(f.ok){j=await f.json();fullRev=j.rev;heavy={frames:j.frames||[],cal_history:j.cal_history||[]}}}
@@ -729,18 +876,21 @@ function drawGate(){
   const on=S.admin_set===false&&!S.wifi.ap;if(on===gateOn)return;gateOn=on;
   $('pwGate').innerHTML=on?`<div class="banner warn" style="display:block;margin-bottom:16px"><b>Set an admin password to use this page.</b> Until it has one, the bridge only does Wi-Fi setup here, so nobody else on your network can move the blinds or change the settings. Home Assistant and MQTT keep working as before.
     <div class="grid2" style="margin-top:10px"><input type="password" id="gNew" placeholder="New password" autocomplete="new-password"><input type="password" id="gNew2" placeholder="Type it again" autocomplete="new-password"></div>
-    <div class="btns" style="margin-top:8px;align-items:center"><button class="btn pri sm" onclick="setFirstPass()">Set password</button><span class="small">The user name is <span class="mono">admin</span>. Your browser asks for it next.</span></div></div>`:'';
+    <div class="btns" style="margin-top:8px;align-items:center"><button class="btn pri sm" id="gSet" onclick="setFirstPass()">Set password</button><span class="small">At least 8 characters. This browser stays signed in; others sign in on the page.</span></div></div>`:'';
 }
 async function setFirstPass(){
   const a=$('gNew').value,b=$('gNew2').value;
   if(a.length<8)return toast('Use at least 8 characters',true);
   if(a!==b)return toast('The two passwords don\'t match',true);
-  if(await api('/api/network',{admin_pass:a})){toast('Password set');setTimeout(()=>location.reload(),800)}
+  const btn=$('gSet');btn.disabled=true;
+  if(await api('/api/network',await newPassFields(a))){toast('Password set');setTimeout(()=>location.reload(),800)}
+  else btn.disabled=false;
 }
 async function clearPass(){
   const cur=$('n_admin_cur').value;if(!cur)return toast('Type the current password first',true);
   if(!confirm('Remove the admin password? Until a new one is set, this page only does Wi-Fi setup. Home Assistant keeps working.'))return;
-  if(await api('/api/network',{admin_pass:'',admin_current:cur})){toast('Password removed');setTimeout(()=>location.reload(),800)}
+  let c;try{c=await challenge(cur)}catch(e){return toast('The bridge is not responding',true)}
+  if(await api('/api/network',{admin_clear:true,admin_nonce:c.nonce,admin_proof:c.proof})){toast('Password removed');setTimeout(()=>location.reload(),800)}
 }
 function pill(id,cls,label){const e=$(id);e.className='pill '+cls;e.querySelector('.lbl').textContent=label;e.title=label}
 
@@ -1105,7 +1255,7 @@ function fillSettings(){
   ['ssid','hostname','mqtt_host','mqtt_port','mqtt_user','base_topic','discovery_prefix','extra_hosts','resync_after'].forEach(k=>{const e=$('n_'+k);if(document.activeElement!==e&&!e.dataset.touched)e.value=n[k]??''});
   $('passSet').textContent=n.pass_set?'(saved)':'';$('mqttPassSet').textContent=n.mqtt_pass_set?'(saved)':'';
   $('n_admin').placeholder=n.admin_set?'Password set: type a new one to change':'None';
-  $('adminCurRow').style.display=$('adminClear').style.display=$('adminRows').style.display=n.admin_set?'':'none';
+  $('adminCurRow').style.display=$('adminClear').style.display=$('adminRows').style.display=$('signOutBtn').style.display=n.admin_set?'':'none';
   if(!$('n_resync_through').dataset.touched)$('n_resync_through').checked=!!n.resync_through;
   if(document.activeElement!==$('n_brand')&&!$('n_brand').dataset.touched)$('n_brand').value=n.brand||'';
   const tzSel=$('n_tz');
@@ -1143,7 +1293,7 @@ async function saveNet(which){
   const b={},v=k=>$('n_'+k).value.trim(),n=C?C.network:{};
   if(which=='wifi'){if(!v('ssid'))return toast('Enter the network name',true);b.ssid=v('ssid');if($('n_pass').value)b.pass=$('n_pass').value}
   if(which=='mqtt'){b.mqtt_host=v('mqtt_host');b.mqtt_port=parseInt(v('mqtt_port'))||1883;b.mqtt_user=v('mqtt_user');if($('n_mqtt_pass').value)b.mqtt_pass=$('n_mqtt_pass').value;b.base_topic=v('base_topic');b.discovery_prefix=v('discovery_prefix')}
-  if(which=='device'){b.hostname=v('hostname');b.brand=v('brand')||'A-OK';const z=TZS.find(t=>t[0]==$('n_tz').value);if(z){b.tz=z[1];b.tz_name=z[0]}if(n.admin_set){b.extra_hosts=v('extra_hosts');b.resync_after=v('resync_after')===''?10:parseInt(v('resync_after'));if(!(b.resync_after>=0&&b.resync_after<=100))return toast('Re-sync after: 0 to 100 moves',true);b.resync_through=$('n_resync_through').checked}if($('n_admin').value){b.admin_pass=$('n_admin').value;if(n.admin_set){if(!$('n_admin_cur').value)return toast('Type the current admin password to change it',true);b.admin_current=$('n_admin_cur').value}}}
+  if(which=='device'){b.hostname=v('hostname');b.brand=v('brand')||'A-OK';const z=TZS.find(t=>t[0]==$('n_tz').value);if(z){b.tz=z[1];b.tz_name=z[0]}if(n.admin_set){b.extra_hosts=v('extra_hosts');b.resync_after=v('resync_after')===''?10:parseInt(v('resync_after'));if(!(b.resync_after>=0&&b.resync_after<=100))return toast('Re-sync after: 0 to 100 moves',true);b.resync_through=$('n_resync_through').checked}const np=$('n_admin').value;if(np){if(np.length<8)return toast('Use at least 8 characters for the admin password',true);const cur=$('n_admin_cur').value;if(n.admin_set&&!cur)return toast('Type the current admin password to change it',true);try{Object.assign(b,await newPassFields(np,n.admin_set?cur:''))}catch(e){return toast('The bridge is not responding',true)}}}
   const j=await api('/api/network',b);
   if(j){toast(j.rebooting?'Saved. Restarting…':'Saved');blindSig='';fullRev=-1;document.querySelectorAll('#s-settings input,#s-settings select').forEach(e=>{delete e.dataset.touched;if(e.type=='password')e.value=''});loadConfig()}
 }
@@ -1212,7 +1362,7 @@ function sendFirmware(f){
   const x=new XMLHttpRequest(),fd=new FormData(),bar=$('fwProg');fd.append('firmware',f);
   bar.style.display='block';$('fwBtn').disabled=true;$('fwMsg').textContent='Uploading…';
   x.upload.onprogress=e=>{if(e.lengthComputable)bar.firstChild.style.width=(e.loaded/e.total*100)+'%'};
-  x.onload=()=>{$('fwBtn').disabled=false;const ok=x.status==200;$('fwMsg').textContent=ok?'Updated. The bridge is restarting; this page reloads in 15 seconds.':'Update failed: '+x.responseText;if(ok)setTimeout(()=>location.reload(),15000)};
+  x.onload=()=>{$('fwBtn').disabled=false;const ok=x.status==200;if(x.status==401){bar.style.display='none';$('fwMsg').textContent='';showLogin();return}$('fwMsg').textContent=ok?'Updated. The bridge is restarting; this page reloads in 15 seconds.':'Update failed: '+x.responseText;if(ok)setTimeout(()=>location.reload(),15000)};
   x.onerror=()=>{$('fwBtn').disabled=false;$('fwMsg').textContent='Upload failed: the bridge stopped responding.'};
   x.open('POST','/update');x.setRequestHeader('X-Bridge','1');x.send(fd);
 }

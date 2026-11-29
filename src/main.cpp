@@ -9,7 +9,6 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <ArduinoOTA.h>
 #include <DNSServer.h>
 #include <ELECHOUSE_CC1101_SRC_DRV.h>
 #include <ESPmDNS.h>
@@ -20,6 +19,8 @@
 #include "aok_sun.h"
 #include "aok_drift.h"
 #include "aok_hosts.h"
+#include "aok_auth.h"
+#include <esp_system.h>
 #include <WebSocketsServer.h>
 #ifdef USE_ETH
 #include <ETH.h>
@@ -34,7 +35,7 @@
 #include "somfy_rts.h"
 #include "web_ui_gz.h"
 
-#define FW_VERSION "1.9.0"
+#define FW_VERSION "1.10.0"
 #define PROJECT_URL "https://github.com/olliemaller/aok-blind-bridge"
 
 // HW-395 / ESP32 DevKit defaults (VSPI). Change in the web UI under Radio if wired differently.
@@ -82,7 +83,8 @@ constexpr float kSomfyMhz = 433.42f;
 constexpr size_t kSomfyRemotes = 3;
 
 struct NetCfg {
-  String ssid, pass, hostname = "aok-blinds", adminPass;
+  String ssid, pass, hostname = "aok-blinds";
+  String authSalt, authKey;  // the admin password as PBKDF2 salt and key (hex); the password itself is never stored
   String brand = "A-OK";            // shown in the page title, setup Wi-Fi name and Home Assistant
   String tz, tzName;                // POSIX time zone string and the IANA name it came from
   String mqttHost;
@@ -198,7 +200,7 @@ DNSServer dns;
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 
-bool radioReady = false, apMode = false, otaReady = false, mdnsReady = false;
+bool radioReady = false, apMode = false, mdnsReady = false;
 bool learnMode = false, rebootPending = false, discoveryPending = true;
 bool learnLocked = false;            // a learn session sticks to the first remote it hears
 bool learnExtra = false;             // this learn session adds a second remote instead
@@ -284,6 +286,7 @@ IPAddress netIp() {
 }
 bool anyMoving();
 void sendError(const String& msg, int code);
+void sendJson(JsonDocument& d, int code);
 bool runScene(const String& key, const String& source, String& err);
 void setLock(size_t i, bool locked, bool save = true);
 bool channelCommand(const String& payload, const String& source, String& err);
@@ -365,7 +368,7 @@ const char* frameKind(const aok::Frame& f) {
 // ---------------------------------------------------------------- persistence
 void saveNet() {
   JsonDocument d;
-  d["ssid"] = net.ssid; d["pass"] = net.pass; d["host"] = net.hostname; d["admin"] = net.adminPass;
+  d["ssid"] = net.ssid; d["pass"] = net.pass; d["host"] = net.hostname; d["as"] = net.authSalt; d["ak"] = net.authKey;
   d["mh"] = net.mqttHost; d["mp"] = net.mqttPort; d["mu"] = net.mqttUser; d["mw"] = net.mqttPass;
   d["base"] = net.base; d["disc"] = net.discovery;
   d["brand"] = net.brand; d["tz"] = net.tz; d["tzn"] = net.tzName;
@@ -378,7 +381,7 @@ void loadNet() {
   const bool upgraded = prefs.isKey("net");
   if (deserializeJson(d, prefs.getString("net", "{}"))) return;
   net.ssid = d["ssid"] | ""; net.pass = d["pass"] | ""; net.hostname = d["host"] | "aok-blinds";
-  net.adminPass = d["admin"] | ""; net.mqttHost = d["mh"] | ""; net.mqttPort = d["mp"] | 1883;
+  net.authSalt = d["as"] | ""; net.authKey = d["ak"] | ""; net.mqttHost = d["mh"] | ""; net.mqttPort = d["mp"] | 1883;
   net.mqttUser = d["mu"] | ""; net.mqttPass = d["mw"] | ""; net.base = d["base"] | "aok_blinds";
   net.discovery = d["disc"] | "homeassistant";
   net.brand = d["brand"] | "";
@@ -387,6 +390,16 @@ void loadNet() {
   // settings saved by 1.0.x/1.1.x: keep what those versions did
   if (!net.brand.length()) net.brand = net.hostname.indexOf("motolux") >= 0 ? "Motolux" : "A-OK";
   if (upgraded && !d["tz"].is<const char*>()) { net.tz = "AEST-10AEDT,M10.1.0,M4.1.0/3"; net.tzName = "Australia/Melbourne"; }
+  // 1.9.x and older kept the admin password as plain text: turn it into a salt and key, then forget it
+  const String legacy = d["admin"] | "";
+  if (legacy.length() && !net.authKey.length()) {
+    uint8_t salt[aok::kAuthSaltBytes], key[aok::kAuthKeyBytes];
+    esp_fill_random(salt, sizeof(salt));
+    aok::pbkdf2Sha256(legacy.c_str(), legacy.length(), salt, sizeof(salt), aok::kAuthIterations, key);
+    net.authSalt = aok::toHex(salt, sizeof(salt)).c_str();
+    net.authKey = aok::toHex(key, sizeof(key)).c_str();
+    saveNet();
+  }
 }
 
 void savePins() {
@@ -1964,8 +1977,8 @@ void pollRadio() {
 // Requests that change something must come from the bridge's own page. A web page
 // on another site can make the browser send a simple POST (a form, or text/plain
 // JSON) to this address, but it can't add a custom header without a CORS
-// preflight, which this server never approves. The browser also re-sends a saved
-// Basic-auth login, so the password alone doesn't stop that.
+// preflight, which this server never approves. The sign-in cookie is SameSite=Strict
+// as well, so other sites can't use it; this check also covers the setup-only mode.
 bool fromOwnPage() {
   if (web.method() != HTTP_POST) return true;
   if (web.header("X-Bridge") == "1") return true;
@@ -2002,29 +2015,122 @@ bool hostOk() {
 const char* const kNeedPassword =
   "set an admin password first: Settings, Device, Admin password. Until then this page only does Wi-Fi setup";
 
-// Every API request: the right Host, the bridge's own page for changes, then the password.
+bool adminSet() { return net.authKey.length() > 0; }
+
+// ---- sign-in (see aok_auth.h for how the password stays off the network)
+aok::NonceBook loginNonces;
+aok::SessionBook sessions;
+const char* const kSessionCookie = "bbs";
+
+String randomHex(size_t bytes) {
+  uint8_t b[32];
+  esp_fill_random(b, bytes);
+  return aok::toHex(b, bytes).c_str();
+}
+
+String tokenHash(const String& token) {
+  uint8_t h[32];
+  aok::sha256(token.c_str(), token.length(), h);
+  return aok::toHex(h, 32).c_str();
+}
+
+void saveSessions() {
+  const String s = sessions.saved().c_str();
+  if (s != prefs.getString("sess", "")) prefs.putString("sess", s);
+}
+
+String sessionCookie() {
+  const String c = aok::cookieValue(web.header("Cookie").c_str(), kSessionCookie).c_str();
+  return c.length() == 64 ? c : String();
+}
+
+bool sessionValid() {
+  const String c = sessionCookie();
+  return c.length() && adminSet() && sessions.check(tokenHash(c).c_str(), millis(), static_cast<uint32_t>(wallClock()));
+}
+
+// Signs this browser in: the cookie can't be read by scripts or sent from other sites.
+void startSession(bool remember) {
+  const String token = randomHex(32);
+  sessions.add(tokenHash(token).c_str(), remember, millis(), static_cast<uint32_t>(wallClock()));
+  if (remember) saveSessions();
+  String c = String(kSessionCookie) + "=" + token + "; Path=/; HttpOnly; SameSite=Strict";
+  if (remember) c += "; Max-Age=" + String(aok::SessionBook::kRememberS);
+  web.sendHeader("Set-Cookie", c);
+}
+
+// Wrong passwords, per address: 5 tries, then a wait that doubles up to 15 minutes.
+// Forgotten after an hour without a wrong try.
+struct LoginFails { uint32_t ip = 0, count = 0, lastMs = 0; };
+LoginFails loginFails[8];
+
+LoginFails& failsFor(uint32_t ip) {
+  for (auto& f : loginFails) if (f.count && millis() - f.lastMs > 3600000UL) f.count = 0;
+  for (auto& f : loginFails) if (f.count && f.ip == ip) return f;
+  LoginFails* pick = &loginFails[0];  // a free entry, else the one left alone longest
+  for (auto& f : loginFails) {
+    if (!f.count) { pick = &f; break; }
+    if (millis() - f.lastMs > millis() - pick->lastMs) pick = &f;
+  }
+  pick->ip = ip; pick->count = 0; pick->lastMs = millis();
+  return *pick;
+}
+
+// Seconds this address still has to wait, 0 when it may try.
+uint32_t loginWait(uint32_t ip) {
+  for (auto& f : loginFails) {
+    if (!f.count || f.ip != ip) continue;
+    const uint32_t wait = aok::loginBackoffSeconds(f.count) * 1000UL, since = millis() - f.lastMs;
+    return since < wait ? (wait - since + 999) / 1000 : 0;
+  }
+  return 0;
+}
+
+// Checks a proof of the current password for a one-time challenge, counting wrong ones.
+// Sends the error itself and returns false when it fails.
+bool checkProof(const String& nonce, const String& proof) {
+  const uint32_t ip = static_cast<uint32_t>(web.client().remoteIP());
+  const uint32_t wait = loginWait(ip);
+  if (wait) {
+    JsonDocument d; d["ok"] = false; d["error"] = "too many wrong passwords: try again in " + String(wait) + " s"; d["retry_after"] = wait;
+    String s; serializeJson(d, s); web.send(429, "application/json", s);
+    return false;
+  }
+  if (!loginNonces.take(nonce.c_str(), millis())) { sendError("the sign-in timed out: try again", 401); return false; }
+  uint8_t key[aok::kAuthKeyBytes];
+  if (aok::fromHex(net.authKey.c_str(), key, sizeof(key)) && aok::sameText(aok::loginProof(key, nonce.c_str()), proof.c_str())) {
+    for (auto& f : loginFails) if (f.count && f.ip == ip) f.count = 0;
+    return true;
+  }
+  LoginFails& f = failsFor(ip);
+  f.count++; f.lastMs = millis();
+  LOGW("Wrong admin password from %s", web.client().remoteIP().toString().c_str());
+  JsonDocument d; d["ok"] = false; d["error"] = "wrong password";
+  if (aok::loginBackoffSeconds(f.count)) d["retry_after"] = aok::loginBackoffSeconds(f.count);
+  String s; serializeJson(d, s); web.send(401, "application/json", s);
+  return false;
+}
+
+// Every API request: the right Host, the bridge's own page for changes, then a signed-in browser.
 // Until a password is set only `setup` requests (Wi-Fi, the password itself, status) work.
 bool authed(bool setup = false) {
   if (!hostOk() || !fromOwnPage()) return false;
-  if (!net.adminPass.length()) {
+  if (!adminSet()) {
     if (setup) return true;
     sendError(kNeedPassword, 403);
     return false;
   }
-  if (web.authenticate("admin", net.adminPass.c_str())) return true;
-  web.requestAuthentication(BASIC_AUTH, "Blind Bridge");
+  if (sessionValid()) return true;
+  JsonDocument d; d["ok"] = false; d["error"] = "sign in first"; d["login"] = true;  // the page shows its sign-in screen
+  sendJson(d, 401);
   return false;
 }
 
-// The live WebSocket can't use the page's login, so the page passes this token in its URL.
-// It comes from /api/state, which needs the login, and changes with the password.
+// The live WebSocket can't use the page's cookie, so the page passes this token in its URL.
+// It comes from /api/state, which needs the sign-in, and changes when anyone signs out
+// or the password changes.
 String wsToken;
-void newWsToken() {
-  char b[25];
-  snprintf(b, sizeof(b), "%08lx%08lx%08lx", static_cast<unsigned long>(esp_random()),
-           static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
-  wsToken = b;
-}
+void newWsToken() { wsToken = randomHex(12); }
 
 void sendJson(JsonDocument& d, int code = 200) {
   String s; serializeJson(d, s);
@@ -2049,13 +2155,13 @@ void handleState() {
   const bool lite = web.hasArg("lite");  // frequent polls skip frames and calibration history
   JsonDocument d;
   buildState(d, lite);
-  if (net.adminPass.length()) d["ws_token"] = wsToken;
+  if (adminSet()) d["ws_token"] = wsToken;
   sendJson(d);
 }
 
 void buildState(JsonDocument& d, bool lite) {
   d["fw"] = FW_VERSION; d["uptime"] = millis() / 1000; d["heap"] = ESP.getFreeHeap(); d["heap_max_block"] = ESP.getMaxAllocHeap();
-  d["admin_set"] = net.adminPass.length() > 0;
+  d["admin_set"] = adminSet();
   d["rev"] = stateRev; d["brand"] = net.brand; d["lite"] = lite;
   d["safe_mode"] = safeMode; d["wind"] = windActive;
   JsonArray scl = d["scenes"].to<JsonArray>();
@@ -2158,7 +2264,7 @@ void handleConfigGet() {
   JsonDocument d;
   JsonObject n = d["network"].to<JsonObject>();
   n["ssid"] = net.ssid; n["pass_set"] = net.pass.length() > 0; n["hostname"] = net.hostname;
-  n["admin_set"] = net.adminPass.length() > 0;
+  n["admin_set"] = adminSet();
   n["mqtt_host"] = net.mqttHost; n["mqtt_port"] = net.mqttPort; n["mqtt_user"] = net.mqttUser;
   n["mqtt_pass_set"] = net.mqttPass.length() > 0; n["base_topic"] = net.base; n["discovery_prefix"] = net.discovery;
   n["brand"] = net.brand; n["tz"] = net.tz; n["tz_name"] = net.tzName;
@@ -2177,14 +2283,29 @@ void scheduleReboot(uint32_t ms = 1500) { rebootPending = true; rebootAtMs = mil
 void handleNetworkPost() {
   if (!authed(true)) return;
   JsonDocument d; if (!bodyJson(d)) return;
-  if (!net.adminPass.length()) {
-    for (const char* k : {"mqtt_host", "mqtt_port", "mqtt_user", "mqtt_pass", "base_topic", "discovery_prefix", "extra_hosts", "resync_after", "resync_through"})
+  if (!adminSet()) {
+    for (const char* k : {"mqtt_host", "mqtt_port", "mqtt_user", "mqtt_pass", "base_topic", "discovery_prefix", "extra_hosts", "resync_after", "resync_through", "admin_clear", "admin_wrapped"})
       if (!d[k].isNull()) { sendError(kNeedPassword, 403); return; }
   }
-  const bool passChange = d["admin_pass"].is<const char*>();
-  if (passChange && net.adminPass.length() && String(d["admin_current"] | "") != net.adminPass) {
-    sendError("the current admin password is wrong", 403);
-    return;
+  // The admin password, worked out in the page (aok_auth.h): a first one arrives as salt and key;
+  // a new one as salt and the key wrapped with the old one, with a proof of the old password;
+  // clearing it needs that proof too.
+  const bool passSet = !adminSet() && !d["admin_key"].isNull();
+  const bool passChange = adminSet() && !d["admin_wrapped"].isNull();
+  const bool passClear = adminSet() && (d["admin_clear"] | false);
+  if (adminSet() && !d["admin_key"].isNull()) { sendError("change the password with the current one", 403); return; }
+  uint8_t newSalt[aok::kAuthSaltBytes], newKey[aok::kAuthKeyBytes];
+  if (passSet || passChange) {
+    const bool shapeOk = aok::fromHex(d["admin_salt"] | "", newSalt, sizeof(newSalt)) &&
+                         aok::fromHex(d[passSet ? "admin_key" : "admin_wrapped"] | "", newKey, sizeof(newKey));
+    if (!shapeOk) { sendError("the new password didn't arrive intact: reload the page and try again"); return; }
+  }
+  if ((passChange || passClear) && !checkProof(d["admin_nonce"] | "", d["admin_proof"] | "")) return;
+  if (passChange) {
+    uint8_t oldKey[aok::kAuthKeyBytes], wrapped[aok::kAuthKeyBytes];
+    memcpy(wrapped, newKey, sizeof(wrapped));
+    aok::fromHex(net.authKey.c_str(), oldKey, sizeof(oldKey));  // checked by checkProof
+    aok::unwrapKey(oldKey, d["admin_nonce"].as<const char*>(), wrapped, newKey);
   }
   // Extra names widen what the DNS-rebinding check lets in, so only the admin sets them (checked above).
   std::string hosts;
@@ -2200,11 +2321,17 @@ void handleNetworkPost() {
   if (d["ssid"].is<const char*>()) { String v = d["ssid"].as<String>(); if (v != net.ssid) { net.ssid = v; reboot = true; } }
   if (d["pass"].is<const char*>() && d["pass"].as<String>().length()) { net.pass = d["pass"].as<String>(); reboot = true; }
   if (d["hostname"].is<const char*>()) { String v = slug(d["hostname"].as<String>()); v.replace("_", "-"); if (v != net.hostname) { net.hostname = v; reboot = true; } }
-  if (passChange) {
-    net.adminPass = d["admin_pass"].as<String>();
+  if (passSet || passChange || passClear) {
+    net.authSalt = passClear ? "" : aok::toHex(newSalt, sizeof(newSalt)).c_str();
+    net.authKey = passClear ? "" : aok::toHex(newKey, sizeof(newKey)).c_str();
+    sessions.clear();  // every browser signs in again, except this one
+    saveSessions();
+    loginNonces.clear();
     newWsToken();
     ws.disconnect();  // open pages reconnect with the new token
-    LOGI(net.adminPass.length() ? "Admin password set" : "Admin password cleared: the page is back to Wi-Fi setup only");
+    if (!passClear) startSession(false);
+    else web.sendHeader("Set-Cookie", String(kSessionCookie) + "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    LOGI(passClear ? "Admin password cleared: the page is back to Wi-Fi setup only" : passSet ? "Admin password set" : "Admin password changed");
   }
   if (d["mqtt_host"].is<const char*>()) net.mqttHost = d["mqtt_host"].as<String>();
   if (d["mqtt_port"].is<int>()) net.mqttPort = d["mqtt_port"];
@@ -2731,9 +2858,8 @@ void handleUpdateDone() {
 void handleUpdateUpload() {
   HTTPUpload& up = web.upload();
   if (up.status == UPLOAD_FILE_START) {
-    updateAllowed = web.header("X-Bridge") == "1" && hostAllowed(web.hostHeader()) &&
-                    net.adminPass.length() && web.authenticate("admin", net.adminPass.c_str());
-    if (!updateAllowed) { LOGW("Refused a firmware upload: it needs the admin password, set from the bridge's own page"); return; }
+    updateAllowed = web.header("X-Bridge") == "1" && hostAllowed(web.hostHeader()) && sessionValid();
+    if (!updateAllowed) { LOGW("Refused a firmware upload: it needs an admin password and a signed-in browser on the bridge's own page"); return; }
     LOGI("Firmware upload started: %s", up.filename.c_str());
     rxStop();
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
@@ -2772,9 +2898,51 @@ void handleRoot() {
   const String etag = String("\"") + FW_VERSION + "-" + WEB_UI_GZ_LEN + "\"";
   web.sendHeader("Cache-Control", "no-cache");
   web.sendHeader("ETag", etag);
+  // no other site may show the page in a frame (clickjacking)
+  web.sendHeader("X-Frame-Options", "DENY");
+  web.sendHeader("Content-Security-Policy", "frame-ancestors 'none'");
   if (web.header("If-None-Match") == etag) { web.send(304); return; }
   web.sendHeader("Content-Encoding", "gzip");
   web.send_P(200, "text/html", reinterpret_cast<const char*>(WEB_UI_GZ), WEB_UI_GZ_LEN);
+}
+
+// GET: what the page needs to sign in (salt and a one-time challenge). POST: the proof.
+void handleLoginGet() {
+  if (!hostOk()) return;
+  JsonDocument d;
+  d["admin_set"] = adminSet();
+  d["signed_in"] = sessionValid();
+  d["brand"] = net.brand;  // for the sign-in screen's title; it's in the setup Wi-Fi name anyway
+  if (adminSet()) {
+    const String nonce = randomHex(aok::kAuthNonceBytes);
+    loginNonces.issue(nonce.c_str(), millis());
+    d["salt"] = net.authSalt; d["iterations"] = aok::kAuthIterations; d["nonce"] = nonce;
+  }
+  web.sendHeader("Cache-Control", "no-store");
+  sendJson(d);
+}
+
+void handleLoginPost() {
+  if (!hostOk() || !fromOwnPage()) return;
+  if (!adminSet()) { sendError(kNeedPassword, 409); return; }
+  JsonDocument d; if (!bodyJson(d)) return;
+  if (!checkProof(d["nonce"] | "", d["proof"] | "")) return;
+  startSession(d["remember"] | false);
+  LOGI("Signed in from %s", web.client().remoteIP().toString().c_str());
+  sendOk();
+}
+
+void handleLogout() {
+  if (!hostOk() || !fromOwnPage()) return;
+  const String c = sessionCookie();
+  if (c.length() && sessions.remove(tokenHash(c).c_str())) {
+    saveSessions();
+    newWsToken();  // the live view of every open page reconnects; signed-in ones get the new token
+    ws.disconnect();
+    LOGI("Signed out from %s", web.client().remoteIP().toString().c_str());
+  }
+  web.sendHeader("Set-Cookie", String(kSessionCookie) + "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+  sendOk();
 }
 
 void handleNotFound() {
@@ -2783,12 +2951,15 @@ void handleNotFound() {
 }
 
 void setupWeb() {
-  static const char* kHeaders[] = {"If-None-Match", "X-Bridge"};
-  web.collectHeaders(kHeaders, 2);
+  static const char* kHeaders[] = {"If-None-Match", "X-Bridge", "Cookie"};
+  web.collectHeaders(kHeaders, 3);
   web.on("/", HTTP_GET, handleRoot);
   web.on("/api/backup", HTTP_GET, handleBackup);
   web.on("/api/restore", HTTP_POST, handleRestore);
   web.on("/api/state", HTTP_GET, handleState);
+  web.on("/api/login", HTTP_GET, handleLoginGet);
+  web.on("/api/login", HTTP_POST, handleLoginPost);
+  web.on("/api/logout", HTTP_POST, handleLogout);
   web.on("/api/config", HTTP_GET, handleConfigGet);
   web.on("/api/network", HTTP_POST, handleNetworkPost);
   web.on("/api/pins", HTTP_POST, handlePinsPost);
@@ -2820,6 +2991,7 @@ void setupWeb() {
   web.onNotFound(handleNotFound);
   web.begin();
   newWsToken();
+  sessions.load(prefs.getString("sess", "").c_str(), millis());
   static const char* kWsHeaders[] = {"Host"};
   ws.onValidateHttpHeader([](String name, String value) { return !name.equalsIgnoreCase("Host") || hostAllowed(value); },
                           kWsHeaders, 1);
@@ -2827,7 +2999,7 @@ void setupWeb() {
   ws.onEvent([](uint8_t num, WStype_t type, uint8_t* url, size_t len) {
     if (type != WStype_CONNECTED) return;
     // with a password set, only pages that passed the login (and so have the token) get the state
-    if (net.adminPass.length() && String(reinterpret_cast<const char*>(url), len).indexOf("t=" + wsToken) < 0) {
+    if (adminSet() && String(reinterpret_cast<const char*>(url), len).indexOf("t=" + wsToken) < 0) {
       ws.disconnect(num);
       return;
     }
@@ -2996,13 +3168,6 @@ void maintainWifi() {
     if (!ntpStarted) { configTzTime(net.tz.length() ? net.tz.c_str() : "UTC0", "pool.ntp.org", "time.google.com"); ntpStarted = true; }
     if (apMode && millis() - staStartMs > 5000) stopAp();
     if (!mdnsReady && MDNS.begin(net.hostname.c_str())) { MDNS.addService("http", "tcp", 80); mdnsReady = true; }
-    if (!otaReady && net.adminPass.length()) {  // PlatformIO/espota updates need the admin password
-      ArduinoOTA.setHostname(net.hostname.c_str());
-      ArduinoOTA.setPassword(net.adminPass.c_str());
-      ArduinoOTA.onStart([]() { rxStop(); });
-      ArduinoOTA.begin();
-      otaReady = true;
-    }
 #ifdef USE_ETH
   } else if (!net.ssid.length() && !apMode && millis() - staStartMs > 30000) {
     LOGW("No network on the Ethernet cable after 30 s: opening the setup Wi-Fi");
@@ -3071,7 +3236,6 @@ void loop() {
   improv::poll();
   maintainWifi();
   web.handleClient();
-  if (otaReady) ArduinoOTA.handle();
   ensureMqtt();
   if (mqtt.connected()) mqtt.loop();
   if (mqtt.connected() && discoveryPending) publishDiscovery();  // scene changes, and the move to device discovery

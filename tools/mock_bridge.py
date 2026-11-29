@@ -1,6 +1,8 @@
 # Local mock of the bridge API for testing ui/index.html in a browser.
-# python3 tools/mock_bridge.py [port]   then open http://localhost:8099
-import json, os, sys, time
+# python3 tools/mock_bridge.py [port] [password]   then open http://localhost:8099
+# The sign-in works like the firmware's (aok_auth.h); with no password given it's "blinds-demo",
+# and "-" starts with none set.
+import hashlib, hmac, json, os, secrets, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -28,6 +30,14 @@ locks = set()
 blinds[2]["presets"] = [dict(name="Privacy", position=30), dict(name="Half", position=50)]
 cal_hist = [dict(name="Kitchen", direction="close", ms=22140, previous_ms=30000, when=int(T0) - 3600)]
 logs = []
+ITER = 10000
+PW = sys.argv[2] if len(sys.argv) > 2 else "blinds-demo"
+AUTH = dict(salt=b"", key=b"")
+if PW != "-":
+    AUTH["salt"] = secrets.token_bytes(16)
+    AUTH["key"] = hashlib.pbkdf2_hmac("sha256", PW.encode(), AUTH["salt"], ITER)
+SESSIONS, NONCES, FAILS = set(), {}, [0, 0.0]
+def backoff(f): return 0 if f < 5 else min(30 << min(f - 5, 5), 900)
 def log(level, text):
     logs.append(dict(seq=len(logs) + 1, ms=int((time.time() - T0) * 1000), level=level, text=text, when=int(time.time())))
 log("I", "Motolux Blind Bridge 1.1.0 started (7 blinds, reset reason 1)")
@@ -81,19 +91,52 @@ def full_state():
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def send(self, code, body, ctype="application/json"):
+    def cookie(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "bbs": return v
+        return ""
+    def signed_in(self): return hashlib.sha256(self.cookie().encode()).hexdigest() in SESSIONS
+    def gate(self, path):
+        # same order as the firmware: own page for POSTs, then a signed-in browser once a password is set
+        if self.command == "POST" and self.headers.get("X-Bridge") != "1": self.send(403, {"ok": False, "error": "refused: requests must come from the bridge's own page"}); return False
+        if not AUTH["key"] or path in ("/", "/api/login", "/api/logout") or self.signed_in(): return True
+        self.send(401, {"ok": False, "error": "sign in first", "login": True}); return False
+    def proof_ok(self, nonce, proof):
+        wait = backoff(FAILS[0]) - (time.time() - FAILS[1])
+        if FAILS[0] >= 5 and wait > 0: self.send(429, {"ok": False, "error": f"too many wrong passwords: try again in {int(wait) + 1} s", "retry_after": int(wait) + 1}); return False
+        if NONCES.pop(nonce, 0) < time.time() - 120: self.send(401, {"ok": False, "error": "the sign-in timed out: try again"}); return False
+        if hmac.compare_digest(hmac.new(AUTH["key"], nonce.encode(), "sha256").hexdigest(), proof): FAILS[0] = 0; return True
+        FAILS[0] += 1; FAILS[1] = time.time()
+        r = {"ok": False, "error": "wrong password"}
+        if backoff(FAILS[0]): r["retry_after"] = backoff(FAILS[0])
+        self.send(401, r); return False
+    def session(self, extra=None):
+        t = secrets.token_hex(32); SESSIONS.add(hashlib.sha256(t.encode()).hexdigest())
+        return [("Set-Cookie", f"bbs={t}; Path=/; HttpOnly; SameSite=Strict" + ("; Max-Age=2592000" if extra else ""))]
+    def send(self, code, body, ctype="application/json", headers=()):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
-        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(data)))
+        for k, v in headers: self.send_header(k, v)
+        self.end_headers(); self.wfile.write(data)
     def do_GET(self):
         u = urlparse(self.path); q = parse_qs(u.query)
-        if u.path == "/": return self.send(200, open(os.path.join(ROOT, "ui", "index.html"), "rb").read(), "text/html")
+        if not self.gate(u.path): return
+        if u.path == "/": return self.send(200, open(os.path.join(ROOT, "ui", "index.html"), "rb").read(), "text/html", [("X-Frame-Options", "DENY")])
+        if u.path == "/api/login":
+            r = dict(admin_set=bool(AUTH["key"]), signed_in=self.signed_in(), brand=NET["brand"])
+            if AUTH["key"]:
+                n = secrets.token_hex(16); NONCES[n] = time.time()
+                r.update(salt=AUTH["salt"].hex(), iterations=ITER, nonce=n)
+            return self.send(200, r)
         if u.path == "/api/state":
-            st = full_state()
+            st = full_state(); st["admin_set"] = bool(AUTH["key"])
+            if AUTH["key"]: st["ws_token"] = "mock"
             if "lite" in q: st.pop("frames"); st.pop("cal_history")
             return self.send(200, st)
         if u.path == "/api/backup": return self.send(200, dict(app="aok-blind-bridge", version="1.2.0", remote=remote, blinds=blinds))
         if u.path == "/api/config":
-            return self.send(200, dict(network=dict(ssid="HomeWiFi", pass_set=True, hostname="aok-blinds", admin_set=False, mqtt_host="192.168.1.20",
+            return self.send(200, dict(network=dict(ssid="HomeWiFi", pass_set=True, hostname="aok-blinds", admin_set=bool(AUTH["key"]), mqtt_host="192.168.1.20",
                 mqtt_port=1883, mqtt_user="mqtt", mqtt_pass_set=True, base_topic="aok_blinds", discovery_prefix="homeassistant", **NET),
                 pins=dict(sck=18, miso=19, mosi=23, cs=5, gdo0=12, gdo2=27, led=2, mhz=433.92, pa_dbm=10), remote=remote, blinds=blinds))
         if u.path == "/api/automation": return self.send(200, dict(AUTO, sunrise=363, sunset=1215, wind=False))
@@ -107,13 +150,31 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0)); body = json.loads(self.rfile.read(n) or b"{}")
         p = urlparse(self.path).path
+        if not self.gate(p): return
+        if p == "/api/login":
+            if not AUTH["key"]: return self.send(409, {"ok": False, "error": "no password"})
+            if not self.proof_ok(body.get("nonce", ""), body.get("proof", "")): return
+            log("I", "Signed in from 127.0.0.1"); return self.send(200, {"ok": True}, headers=self.session(body.get("remember")))
+        if p == "/api/logout":
+            SESSIONS.discard(hashlib.sha256(self.cookie().encode()).hexdigest())
+            return self.send(200, {"ok": True}, headers=[("Set-Cookie", "bbs=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")])
         if p == "/api/mqtt/test":
             ok = body.get("user") == "mqtt"
             return self.send(200, dict(ok=True, connected=ok, state=0 if ok else 5, message="Connected. These settings work." if ok else "The broker rejected the username or password."))
         if p == "/api/network":
+            hdrs = []
+            if "admin_key" in body and not AUTH["key"]:
+                AUTH.update(salt=bytes.fromhex(body["admin_salt"]), key=bytes.fromhex(body["admin_key"])); SESSIONS.clear(); hdrs = self.session()
+            elif AUTH["key"] and ("admin_wrapped" in body or body.get("admin_clear")):
+                if not self.proof_ok(body.get("admin_nonce", ""), body.get("admin_proof", "")): return
+                if body.get("admin_clear"): AUTH.update(salt=b"", key=b""); SESSIONS.clear()
+                else:
+                    pad = hmac.new(AUTH["key"], ("rekey:" + body["admin_nonce"]).encode(), "sha256").digest()
+                    AUTH.update(salt=bytes.fromhex(body["admin_salt"]), key=bytes(a ^ b for a, b in zip(bytes.fromhex(body["admin_wrapped"]), pad)))
+                    SESSIONS.clear(); hdrs = self.session()
             for k in ("brand", "tz", "tz_name", "extra_hosts", "resync_after", "resync_through"):
                 if k in body: NET[k] = body[k]
-            log("I", "Network settings saved"); return self.send(200, {"ok": True, "rebooting": False})
+            log("I", "Network settings saved"); return self.send(200, {"ok": True, "rebooting": False}, headers=hdrs)
         if p == "/api/command" and body["id"] == "all":
             for b in blinds:
                 if "," in b["channels"]: continue

@@ -62,7 +62,7 @@ Each measurement is saved and added to the calibration log. Do it again any time
 
 - **Blind brand.** Sets the name used in the title, the setup Wi-Fi and Home Assistant, for example `Motolux`.
 - **Time zone.** Set automatically from your browser the first time. It's used for log and calibration times.
-- **Admin password.** Adds a login (user `admin`) to the page. From 1.8.0 the page only does Wi-Fi setup until one is set: a banner on every tab asks for it, and the other buttons answer with a message saying to set it. Home Assistant and MQTT keep working either way. Over-the-air updates (from the page or from PlatformIO `espota`) need it. To change or remove it, type the current password in *Current admin password* first.
+- **Admin password.** At least 8 characters. Other browsers sign in on the page's sign-in screen (from 1.10.0; before, the browser's own login pop-up with user `admin`). From 1.8.0 the page only does Wi-Fi setup until one is set: a banner on every tab asks for it, and the other buttons answer with a message saying to set it. Home Assistant and MQTT keep working either way. Firmware updates from the page need it. To change or remove it, type the current password in *Current admin password* first. **Sign out** signs this browser out.
 - **Backup.** Downloads your blinds, remote codes, pins and settings (no passwords). **Restore from file** loads them onto another board.
 - **Logs.** The last 120 events: commands, remote presses, connections, calibrations and errors. Download them when reporting a problem.
 
