@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.10.1] - 2026-11-29
+
+### Fixed
+- **Updating from the page works.** The check that the uploaded file is ESP32 firmware looked at the start of the second piece of the upload as well as the first, so every update from *Settings → Firmware* (and the *Install* button) was refused with "That file isn't ESP32 firmware". It now checks only the file's first byte. 1.9.0 and 1.10.0 have this bug: update them over USB with the web installer (choose not to erase, so blinds and settings are kept), or, on 1.9.0 only, with espota from a computer on the same network.
+
+### Changed
+- **The whole page is black and white**, matching the sign-in screen: black buttons, switches, selected tab and logo tile in light mode, white in dark mode, greys for everything else. Green, amber and red only for status. Links are underlined text, focus rings grey, and time fields now follow dark mode.
+
 ## [1.10.0] - 2026-11-29
 
 ### Added
