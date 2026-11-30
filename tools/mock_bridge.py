@@ -42,9 +42,9 @@ def log(level, text):
     logs.append(dict(seq=len(logs) + 1, ms=int((time.time() - T0) * 1000), level=level, text=text, when=int(time.time())))
 log("I", "Motolux Blind Bridge 1.1.0 started (7 blinds, reset reason 1)")
 log("I", "CC1101 radio ready at 433.92 MHz")
-log("I", "Wi-Fi connected to HomeWiFi, IP 192.168.0.150, signal -58 dBm")
-log("W", "MQTT 192.168.0.202:1883: broker not reachable (code -2)")
-log("I", "MQTT connected to 192.168.0.202:1883")
+log("I", "Wi-Fi connected to HomeWiFi, IP 192.168.1.150, signal -58 dBm")
+log("W", "MQTT 192.168.1.20:1883: broker not reachable (code -2)")
+log("I", "MQTT connected to 192.168.1.20:1883")
 frames = [
     dict(protocol="somfy", ago_s=2, payload="A7F3127D0A9B21", address="0F12AB", rolling_code=233, action="down", matched=True, repeats=4, kind="down"),
     dict(ago_s=4, payload="A1B2C33F0001F42A", remote_id="3F", prefix="A1B2C3", channels="1", action="open", matched=True, repeats=3, kind="up", code="F4"),
@@ -73,7 +73,7 @@ def move(b, target):
 
 def full_state():
     out = dict(fw="1.3.0", rev=REV[0], brand=NET["brand"], uptime=int(time.time() - T0) + 7300, heap=181234, reset_reason=1, time=int(time.time()), log_seq=len(logs),
-               wifi=dict(connected=True, ssid="HomeWiFi", ip="192.168.0.150", rssi=-58, ap=False, hostname="aok-blinds"),
+               wifi=dict(connected=True, ssid="HomeWiFi", ip="192.168.1.150", rssi=-58, ap=False, hostname="aok-blinds"),
                mqtt=dict(configured=True, connected=True, state=0),
                radio=dict(ready=True, overflow=0, mhz=433.92, rx_mhz=433.67, rx_bw=812, last_tx_ago_s=12, last_rx_ago_s=4), somfy=SOMFY,
                remote=dict(remote, timings={}, complete=True, learning=False, learn_status="complete"),
@@ -136,7 +136,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, st)
         if u.path == "/api/backup": return self.send(200, dict(app="aok-blind-bridge", version="1.2.0", remote=remote, blinds=blinds))
         if u.path == "/api/config":
-            return self.send(200, dict(network=dict(ssid="HomeWiFi", pass_set=True, hostname="aok-blinds", admin_set=bool(AUTH["key"]), mqtt_host="192.168.0.202",
+            return self.send(200, dict(network=dict(ssid="HomeWiFi", pass_set=True, hostname="aok-blinds", admin_set=bool(AUTH["key"]), mqtt_host="192.168.1.20",
                 mqtt_port=1883, mqtt_user="mqtt", mqtt_pass_set=True, base_topic="aok_blinds", discovery_prefix="homeassistant", **NET),
                 pins=dict(sck=18, miso=19, mosi=23, cs=5, gdo0=12, gdo2=27, led=2, mhz=433.92, pa_dbm=10), remote=remote, blinds=blinds))
         if u.path == "/api/automation": return self.send(200, dict(AUTO, sunrise=363, sunset=1215, wind=False))
@@ -144,7 +144,7 @@ class H(BaseHTTPRequestHandler):
             after = int(q.get("after", ["0"])[0])
             return self.send(200, dict(seq=len(logs), lines=[l for l in logs if l["seq"] > after]))
         if u.path == "/api/mqtt/discover":
-            return self.send(200, dict(brokers=[dict(host="homeassistant.local", ip="192.168.0.202", port=1883, what="Home Assistant")]))
+            return self.send(200, dict(brokers=[dict(host="homeassistant.local", ip="192.168.1.20", port=1883, what="Home Assistant")]))
         if u.path == "/api/scan": return self.send(200, dict(scanning=False, networks=[dict(ssid="HomeWiFi", rssi=-55, secure=True), dict(ssid="Telstra1234", rssi=-77, secure=True)]))
         self.send(404, {"ok": False})
     def do_POST(self):
