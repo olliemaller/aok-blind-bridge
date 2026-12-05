@@ -2283,6 +2283,12 @@ void scheduleReboot(uint32_t ms = 1500) { rebootPending = true; rebootAtMs = mil
 
 void handleNetworkPost() {
   if (!authed(true)) return;
+  const bool viaSetupWifi = apMode && web.client().localIP() == WiFi.softAPIP();
+  if (!aok::setupWifiMayChange(viaSetupWifi, net.ssid.length() > 0, sessionValid())) {
+    LOGW("Refused a settings change over the setup Wi-Fi from %s: a home network is already saved", web.client().remoteIP().toString().c_str());
+    sendError("Wi-Fi is already set up, so the open setup Wi-Fi can't change it. Set it again over USB from the web installer, or set an admin password from your home network first", 403);
+    return;
+  }
   JsonDocument d; if (!bodyJson(d)) return;
   if (!adminSet()) {
     for (const char* k : {"mqtt_host", "mqtt_port", "mqtt_user", "mqtt_pass", "base_topic", "discovery_prefix", "extra_hosts", "resync_after", "resync_through", "admin_clear", "admin_wrapped"})
@@ -3042,6 +3048,7 @@ void result(uint8_t cmd, std::initializer_list<String> strings) {
   uint8_t d[250];
   size_t k = 2;
   for (const String& s : strings) {
+    if (k >= sizeof(d)) break;  // no room left even for the length byte
     const size_t l = min<size_t>(s.length(), sizeof(d) - k - 1);
     d[k++] = static_cast<uint8_t>(l); memcpy(d + k, s.c_str(), l); k += l;
   }
