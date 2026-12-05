@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.10.2] - 2026-12-05
+
+### Fixed
+- **The bridge rejoins your Wi-Fi after an outage.** When the Wi-Fi dropped (a router restart, for one), the setup Wi-Fi opened at once instead of after 45 s, and if the router turned the bridge away while it was still starting up, the bridge never tried your network again: it sat in *Setup mode* until it was restarted, which looked like it had forgotten the Wi-Fi password. The saved network and password were never erased. The bridge now keeps trying your network itself, every 15 s, doubling to once a minute, with the setup Wi-Fi open or not, and closes the setup Wi-Fi as soon as it is back on.
+
+### Security
+- **The open setup Wi-Fi can't change a saved Wi-Fi.** Without an admin password, anyone who joined the setup Wi-Fi (for example while your router was off) could change the bridge's Wi-Fi network from the page. Once a network is saved, settings changes over the setup Wi-Fi now need a signed-in admin. First-time setup works as before. To change the Wi-Fi without signing in, use the web installer over USB (Improv). The page on your home network is unchanged.
+- **The web installer no longer loads code from a CDN.** ESP Web Tools 10.5.2 is served from the installer's own site instead of unpkg.com, copied from the npm package after checking it against the registry's checksum.
+- Improv replies can't write past their buffer if a reply ever grows past 250 bytes.
+
 ## [1.10.1] - 2026-11-29
 
 ### Fixed
