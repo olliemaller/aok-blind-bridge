@@ -35,7 +35,7 @@
 #include "somfy_rts.h"
 #include "web_ui_gz.h"
 
-#define FW_VERSION "1.10.1"
+#define FW_VERSION "1.10.2"
 #define PROJECT_URL "https://github.com/olliemaller/aok-blind-bridge"
 
 // HW-395 / ESP32 DevKit defaults (VSPI). Change in the web UI under Radio if wired differently.
@@ -227,6 +227,7 @@ uint32_t stateRev = 1;               // bumps when frames, calibration history o
 bool positionsDirty = false;         // positions are written to flash a few seconds after things settle
 uint32_t positionsDirtyMs = 0;
 uint32_t learnStartedMs = 0, rebootAtMs = 0, lastMqttTryMs = 0, lastDiagMs = 0, staStartMs = 0;
+uint32_t staRetryMs = 0, staBackoffMs = 15000;  // our own retries of the home Wi-Fi
 uint32_t lastTxMs = 0, lastRxFlashMs = 0;
 uint32_t mqttRetryMs = 5000;           // grows to 60 s while the broker is unreachable
 HeardFrame frames[kMaxFrames];
@@ -3082,7 +3083,7 @@ void handle(const uint8_t* d, size_t n) {
       provisioning = true; provisionStartMs = millis();
       WiFi.mode(apMode ? WIFI_AP_STA : WIFI_STA);
       WiFi.begin(net.ssid.c_str(), net.pass.c_str());
-      staStartMs = millis();
+      staStartMs = staRetryMs = millis(); staBackoffMs = 15000;
       break;
     }
     default: error(ErrUnknownCmd);
@@ -3157,7 +3158,7 @@ void setupWifi() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(net.ssid.c_str(), net.pass.c_str());
-  staStartMs = millis();
+  staStartMs = staRetryMs = millis();
 }
 
 void maintainWifi() {
@@ -3168,6 +3169,15 @@ void maintainWifi() {
     if (up && WiFi.status() == WL_CONNECTED) WiFi.setSleep(false);  // modem sleep holds incoming MQTT commands until the next wake-up
     if (up) LOGI("Wi-Fi connected to %s, IP %s, signal %d dBm", net.ssid.c_str(), netIp().toString().c_str(), WiFi.RSSI());
     else if (net.ssid.length()) LOGW("Wi-Fi disconnected from %s", net.ssid.c_str());
+    // a drop starts a fresh 45 s before the setup Wi-Fi opens (it opened at once after any drop)
+    staStartMs = staRetryMs = millis(); staBackoffMs = 15000;
+  }
+  // The core gives up after some disconnects (AUTH_FAIL while a router is still booting, for one),
+  // so keep joining the saved network ourselves, setup Wi-Fi open or not: 15 s, doubling to 1 minute.
+  if (net.ssid.length() && WiFi.status() != WL_CONNECTED && millis() - staRetryMs > staBackoffMs) {
+    WiFi.disconnect();
+    WiFi.begin(net.ssid.c_str(), net.pass.c_str());
+    staRetryMs = millis(); staBackoffMs = min<uint32_t>(staBackoffMs * 2, 60000);
   }
   if (up) {
     if (!ntpStarted) { configTzTime(net.tz.length() ? net.tz.c_str() : "UTC0", "pool.ntp.org", "time.google.com"); ntpStarted = true; }

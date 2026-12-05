@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.10.2] - 2026-12-05
+
+### Fixed
+- **The bridge rejoins your Wi-Fi after an outage.** When the Wi-Fi dropped (a router restart, for one), the setup Wi-Fi opened at once instead of after 45 s, and if the router turned the bridge away while it was still starting up, the bridge never tried your network again: it sat in *Setup mode* until it was restarted, which looked like it had forgotten the Wi-Fi password. The saved network and password were never erased. The bridge now keeps trying your network itself, every 15 s, doubling to once a minute, with the setup Wi-Fi open or not, and closes the setup Wi-Fi as soon as it is back on.
+
 ## [1.10.1] - 2026-11-29
 
 ### Fixed
