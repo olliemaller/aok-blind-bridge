@@ -105,7 +105,7 @@ Go to *Settings → Firmware → Check for updates*. The page downloads the new 
 - **Forgotten password:** see [Reset and removal](#reset-and-removal). Backups never include passwords.
 - **Other sites can't use the bridge.** It only answers API requests addressed to its own IP address or `.local` name, which blocks DNS rebinding (a trick where a web site points its own name at your bridge). With a password set, the status and the live updates on port 81 need a signed-in browser too, and other sites can't show the page in a frame.
 - **Names from your router.** To open the page as `aok-blinds.lan` or another name your router or local DNS gives the bridge, add it under *Settings → Device → Other names* (up to 4, separated by commas; from 1.9.0). Only the admin can change the list. Add only names your own network answers: each one is a name the bridge trusts.
-- **The setup Wi-Fi is open** (no Wi-Fi password), because people flash from the browser and have no way to read a printed code. It appears on first start, and again if the bridge can't join your Wi-Fi for 45 s. While it's up, anyone in range can join it and open the page. Without an admin password they can only change the Wi-Fi settings, which could take the bridge off your network. With a password set they can't change anything. Set a password, and keep the bridge within range of your Wi-Fi.
+- **The setup Wi-Fi is open** (no Wi-Fi password), because people flash from the browser and have no way to read a printed code. It appears on first start, and again if the bridge can't join your Wi-Fi for 45 s. While it's up, anyone in range can join it and open the page. From 1.10.2, once the bridge has a Wi-Fi network saved, the setup Wi-Fi can't change any settings unless you're signed in as admin there; before 1.10.2, with no admin password, anyone on it could change the Wi-Fi settings and take the bridge off your network. First-time setup (no network saved yet) works as before. To change the saved Wi-Fi without signing in, for example after typing the password wrong or getting a new router, use the [web installer](https://blinds.maller.com.au/) over USB: it sets the Wi-Fi with Improv and keeps your settings if you choose not to erase. Set a password, and keep the bridge within range of your Wi-Fi.
 
 ## Reset and removal
 
@@ -163,7 +163,7 @@ python3 tools/mock_bridge.py           # fake bridge API at http://localhost:809
 | `include/aok_drift.h`, `include/aok_hosts.h` | Drift-correction decisions and the extra host name checks, host-tested by `test/test_logic.cpp` |
 | `ui/index.html` | The web dashboard |
 | `esphome/` | ESPHome component and example |
-| `site/` | Web installer (deployed to GitHub Pages by the release workflow) |
+| `site/` | Web installer (deployed to GitHub Pages by the release workflow). ESP Web Tools 10.5.2 is served from `site/vendor/`, copied from the npm package after checking it against the registry's sha512 |
 
 Releases are automatic. Bump `FW_VERSION` in `src/main.cpp`, add a section to [CHANGELOG.md](CHANGELOG.md), and push to `main`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

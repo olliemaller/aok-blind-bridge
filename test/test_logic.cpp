@@ -55,6 +55,11 @@ int main() {
   CHECK(!aok::hostInList("blinds.lan", "aok-blinds.lan"));
   CHECK(!aok::hostInList("", "aok-blinds.lan"));
   CHECK(!aok::hostInList("a.lan", ""));
+  // setup Wi-Fi: first-time setup works, a saved network needs the admin there
+  CHECK(aok::setupWifiMayChange(true, false, false));
+  CHECK(!aok::setupWifiMayChange(true, true, false));
+  CHECK(aok::setupWifiMayChange(true, true, true));
+  CHECK(aok::setupWifiMayChange(false, true, false));
   if (failures) return 1;
   std::printf("drift and host names ok\n");
   return 0;

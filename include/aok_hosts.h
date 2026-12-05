@@ -60,4 +60,10 @@ inline bool hostInList(const std::string& host, const std::string& list) {
   return !host.empty() && !list.empty() && ("," + list + ",").find("," + host + ",") != std::string::npos;
 }
 
+// The setup Wi-Fi has no password. Once a home network is saved, joining the setup Wi-Fi
+// mustn't be enough to change the bridge's settings: that needs a signed-in admin (or Improv over USB).
+inline bool setupWifiMayChange(bool viaSetupWifi, bool wifiSaved, bool signedIn) {
+  return !viaSetupWifi || !wifiSaved || signedIn;
+}
+
 }  // namespace aok
