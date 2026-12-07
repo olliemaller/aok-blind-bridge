@@ -5,12 +5,18 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>A-OK Blind Bridge: install</title>
 <meta name="description" content="Local Home Assistant control for 433 MHz A-OK blind motors (Motolux and others) with an ESP32 and a CC1101. Install from your browser.">
+<link rel="canonical" href="https://blinds.maller.com.au/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:title" content="A-OK Blind Bridge: install">
+<meta property="og:description" content="Local Home Assistant control for 433 MHz A-OK blind motors (Motolux and others) with an ESP32 and a CC1101. Install from your browser.">
+<meta property="og:url" content="https://blinds.maller.com.au/">
 <!-- esp-web-tools 10.5.2, dist/web from the npm tarball (sha512-i5qsHv1bnrb/9gmKEN7qIaDTMOMy6OctrgFVXStrU2s79erY2Z7IKydveNk0eDhQTarfwyR4eXspOUIF6kYawg==), served from this site instead of a CDN -->
 <script type="module" src="vendor/esp-web-tools-10.5.2/install-button.js"></script>
 <style>
-:root{--bg:#f6f7f9;--panel:#fff;--line:#e3e6eb;--text:#14171c;--text2:#59606b;--acc:#1f6feb;--warn-bg:#fdf3e1;--warn:#9a6100;
+:root{--bg:#f6f7f9;--panel:#fff;--line:#e3e6eb;--text:#14171c;--text2:#59606b;--acc:#0a0a0a;--warn-bg:#fdf3e1;--warn:#9a6100;
   --font:-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
-@media (prefers-color-scheme:dark){:root{--bg:#101214;--panel:#181b1f;--line:#2a2f36;--text:#eceef1;--text2:#a4abb5;--acc:#4c8dff;--warn-bg:#2d2312;--warn:#e5ad4a}}
+@media (prefers-color-scheme:dark){:root{--bg:#101214;--panel:#181b1f;--line:#2a2f36;--text:#eceef1;--text2:#a4abb5;--acc:#fff;--warn-bg:#2d2312;--warn:#e5ad4a}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 var(--font);-webkit-font-smoothing:antialiased}
 main{max-width:760px;margin:0 auto;padding:48px 20px 64px}
@@ -22,7 +28,7 @@ ol{margin:0;padding-left:20px}li{margin:6px 0}
 code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px;background:var(--bg);padding:1px 5px;border-radius:5px}
 a{color:var(--acc)}
 .install{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-.btn{display:inline-flex;align-items:center;height:42px;padding:0 18px;border-radius:10px;background:var(--acc);color:#fff;font:inherit;font-weight:600;border:0;cursor:pointer}
+.btn{display:inline-flex;align-items:center;height:42px;padding:0 18px;border-radius:10px;background:var(--acc);color:var(--bg);font:inherit;font-weight:600;border:0;cursor:pointer}
 .note{background:var(--warn-bg);color:var(--warn);border-radius:10px;padding:10px 14px;font-size:14px;margin-top:14px}
 table{border-collapse:collapse;width:100%;font-size:14px}td,th{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}th{color:var(--text2);font-weight:500}
 .muted{color:var(--text2);font-size:14px}
@@ -30,7 +36,7 @@ table{border-collapse:collapse;width:100%;font-size:14px}td,th{text-align:left;p
 </head>
 <body>
 <main>
-  <svg width="44" height="44" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#1f6feb"/><rect x="8" y="7" width="14" height="2.2" rx="1" fill="#fff"/><rect x="9" y="9" width="12" height="9" fill="#fff" opacity=".85"/><rect x="9" y="18" width="12" height="1.6" rx=".8" fill="#fff"/><rect x="8" y="22" width="14" height="1.4" rx=".7" fill="#fff" opacity=".6"/></svg>
+  <img src="favicon.svg" width="44" height="44" alt="">
   <h1>A-OK Blind Bridge</h1>
   <p class="lead">Local control of 433 MHz A-OK blind motors (sold as Motolux and under other names) from Home Assistant, using an ESP32 and a CC1101 radio. No cloud, no hub.</p>
 
@@ -49,12 +55,21 @@ table{border-collapse:collapse;width:100%;font-size:14px}td,th{text-align:left;p
       </esp-web-install-button>
       <span class="muted" id="ver"></span>
     </div>
+    <p class="muted">The installer picks the classic ESP32 or the ESP32-S3 build to match your board.</p>
+    <div class="install">
+      <esp-web-install-button manifest="firmware/manifest-eth.json">
+        <button slot="activate" class="btn">Install the Ethernet build</button>
+        <span slot="unsupported">Your browser can't flash devices. Use Chrome or Edge on a computer.</span>
+        <span slot="not-allowed">Open this page over https to install.</span>
+      </esp-web-install-button>
+      <span class="muted">For the WT32-ETH01, which needs a USB-to-serial adapter.</span>
+    </div>
     <p class="note">If it can't connect, hold the <b>BOOT</b> button on the ESP32 while you press Install. On Windows you may need the CP210x or CH340 USB driver.</p>
   </div>
 
   <div class="card">
     <h2>Wiring</h2>
-    <p class="muted" style="margin-top:0">Power the CC1101 from 3V3, never 5V.</p>
+    <p class="muted" style="margin-top:0">Power the CC1101 from 3V3, never 5V. ESP32-S3 and WT32-ETH01 boards use other pins: see <a href="https://github.com/olliemaller/aok-blind-bridge/blob/main/docs/setup.md">setup</a>.</p>
     <table>
       <tr><th>CC1101</th><th>ESP32 (HW-395 / DevKit)</th></tr>
       <tr><td>1 GND</td><td>GND</td></tr>
