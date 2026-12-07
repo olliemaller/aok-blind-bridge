@@ -114,6 +114,7 @@ jobs:
             ],
             "ota": "aok-blind-bridge-ota.bin",
             "ota_eth": "aok-blind-bridge-eth-ota.bin",
+            "ota_s3": "aok-blind-bridge-s3-ota.bin",
             "notes_url": "https://github.com/${{ github.repository }}/releases/tag/$tag"
           }
           JSON
