@@ -4,6 +4,10 @@
 
 #include "aok_drift.h"
 #include "aok_hosts.h"
+#include "aok_variant.h"
+
+#include <fstream>
+#include <sstream>
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++failures; } } while (0)
@@ -60,7 +64,26 @@ int main() {
   CHECK(!aok::setupWifiMayChange(true, true, false));
   CHECK(aok::setupWifiMayChange(true, true, true));
   CHECK(aok::setupWifiMayChange(false, true, false));
+
+  // OTA variant: each build asks the manifest for its own file, and release.yml writes that key
+  CHECK(aok::otaKey("") == "ota" && aok::otaKey("s3") == "ota_s3" && aok::otaKey("eth") == "ota_eth");
+#if defined(USE_ETH)
+  CHECK(aok::otaKey() == "ota_eth");
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+  CHECK(aok::otaKey() == "ota_s3");
+#else
+  CHECK(aok::otaKey() == "ota");
+#endif
+  std::ifstream yml(".github/workflows/release.yml");
+  std::stringstream rel;
+  rel << yml.rdbuf();
+  CHECK(yml.good());
+  for (const char* v : {"", "s3", "eth"}) {
+    const std::string line = "\"" + aok::otaKey(v) + "\": \"" + aok::otaAsset(v) + "\"";
+    CHECK(rel.str().find(line) != std::string::npos);
+    CHECK(rel.str().find("cp site/firmware/aok-blind-bridge-$v" + aok::otaAsset(v).substr(16) + " site/firmware/" + aok::otaAsset(v)) != std::string::npos);
+  }
   if (failures) return 1;
-  std::printf("drift and host names ok\n");
+  std::printf("drift, host names and OTA variants ok\n");
   return 0;
 }

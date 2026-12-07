@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.10.3] - 2026-12-07
+
+### Fixed
+- **Check for updates installs the right file on ESP32-S3 boards.** The bridge only knew the classic ESP32 and the WT32-ETH01 Ethernet builds, so an ESP32-S3 bridge downloaded the classic ESP32 update file, which it can't run. Each build now knows which one it is (ESP32, ESP32-S3 or WT32-ETH01) and asks the update manifest for its own file. The manifest lists the ESP32-S3 file as `ota_s3`. An ESP32-S3 bridge on 1.10.2 or older still asks for the classic file: update it once by uploading `aok-blind-bridge-1.10.3-s3-ota.bin` in *Settings → Firmware*, or over USB with the web installer.
+- Host test `test/test_logic.cpp` checks each build's manifest key and that the release workflow publishes it, for all three builds, in CI.
+
 ## [1.10.2] - 2026-12-05
 
 ### Fixed

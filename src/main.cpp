@@ -20,6 +20,7 @@
 #include "aok_drift.h"
 #include "aok_hosts.h"
 #include "aok_auth.h"
+#include "aok_variant.h"
 #include <esp_system.h>
 #include <WebSocketsServer.h>
 #ifdef USE_ETH
@@ -35,7 +36,7 @@
 #include "somfy_rts.h"
 #include "web_ui_gz.h"
 
-#define FW_VERSION "1.10.2"
+#define FW_VERSION "1.10.3"
 #define PROJECT_URL "https://github.com/olliemaller/aok-blind-bridge"
 
 // HW-395 / ESP32 DevKit defaults (VSPI). Change in the web UI under Radio if wired differently.
@@ -2242,6 +2243,7 @@ void buildState(JsonDocument& d, bool lite) {
 #else
   d["build"] = "wifi";
 #endif
+  d["ota"] = aok::otaKey();  // the update manifest key for this board's OTA file
 }
 
 // Live updates: push the light state to open pages several times a second while
