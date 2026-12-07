@@ -100,6 +100,8 @@ jobs:
             cp site/firmware/aok-blind-bridge-$v-eth-ota.bin site/firmware/aok-blind-bridge-eth-ota.bin
             cp site/firmware/aok-blind-bridge-$v-eth-factory.bin site/firmware/aok-blind-bridge-eth-factory.bin
           fi
+          cp site/firmware/aok-blind-bridge-$v-s3-factory.bin site/firmware/aok-blind-bridge-s3-factory.bin
+          cp site/firmware/aok-blind-bridge-$v-s3-ota.bin site/firmware/aok-blind-bridge-s3-ota.bin
           cat > site/firmware/manifest.json <<JSON
           {
             "name": "A-OK Blind Bridge",
@@ -107,10 +109,24 @@ jobs:
             "home_assistant_domain": "mqtt",
             "new_install_prompt_erase": true,
             "builds": [
-              { "chipFamily": "ESP32", "parts": [ { "path": "aok-blind-bridge-factory.bin", "offset": 0 } ] }
+              { "chipFamily": "ESP32", "parts": [ { "path": "aok-blind-bridge-factory.bin", "offset": 0 } ] },
+              { "chipFamily": "ESP32-S3", "parts": [ { "path": "aok-blind-bridge-s3-factory.bin", "offset": 0 } ] }
             ],
             "ota": "aok-blind-bridge-ota.bin",
             "ota_eth": "aok-blind-bridge-eth-ota.bin",
+            "notes_url": "https://github.com/${{ github.repository }}/releases/tag/$tag"
+          }
+          JSON
+          # The WT32-ETH01 is an ESP32 too, and a manifest can hold one build per chip, so it has its own.
+          cat > site/firmware/manifest-eth.json <<JSON
+          {
+            "name": "A-OK Blind Bridge (Ethernet, WT32-ETH01)",
+            "version": "$v",
+            "home_assistant_domain": "mqtt",
+            "new_install_prompt_erase": true,
+            "builds": [
+              { "chipFamily": "ESP32", "parts": [ { "path": "aok-blind-bridge-eth-factory.bin", "offset": 0 } ] }
+            ],
             "notes_url": "https://github.com/${{ github.repository }}/releases/tag/$tag"
           }
           JSON
