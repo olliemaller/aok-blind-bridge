@@ -1330,7 +1330,7 @@ async function installUpdate(){
   b.disabled=true;m.textContent='Downloading…';
   try{
     const base=UPDATE_MANIFEST.replace(/[^/]+$/,'');
-    const ota=S&&S.build=='eth'&&updInfo.ota_eth?updInfo.ota_eth:updInfo.ota;const r=await fetch(base+ota,{cache:'no-store'});if(!r.ok)throw 0;
+    const ota=updInfo[S&&S.ota||'ota'];if(!ota)throw 0;const r=await fetch(base+ota,{cache:'no-store'});if(!r.ok)throw 0;
     const blob=await r.blob();
     sendFirmware(new File([blob],ota),true);
   }catch(e){m.textContent='Download failed. Try again, or download the .bin from GitHub and upload it below.';b.disabled=false}
