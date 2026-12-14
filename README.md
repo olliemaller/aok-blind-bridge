@@ -160,7 +160,7 @@ python3 tools/mock_bridge.py           # fake bridge API at http://localhost:809
 |---|---|
 | `src/main.cpp` | Firmware: radio, position model, MQTT, web API, Improv |
 | `include/aok_protocol.h` | Protocol encode/decode, header-only and host-testable |
-| `include/aok_drift.h`, `include/aok_hosts.h` | Drift-correction decisions and the extra host name checks, host-tested by `test/test_logic.cpp` |
+| `include/aok_drift.h`, `include/aok_hosts.h`, `include/aok_pairing.h` | Drift-correction decisions, the extra host name checks and the own-ID choice, host-tested by `test/test_logic.cpp` |
 | `ui/index.html` | The web dashboard |
 | `esphome/` | ESPHome component and example |
 | `site/` | Web installer (deployed to GitHub Pages by the release workflow). ESP Web Tools 10.5.2 is served from `site/vendor/`, copied from the npm package after checking it against the registry's sha512 |

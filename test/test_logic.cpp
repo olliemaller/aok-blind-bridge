@@ -4,6 +4,7 @@
 
 #include "aok_drift.h"
 #include "aok_hosts.h"
+#include "aok_pairing.h"
 #include "aok_variant.h"
 
 #include <fstream>
@@ -83,7 +84,15 @@ int main() {
     CHECK(rel.str().find(line) != std::string::npos);
     CHECK(rel.str().find("cp site/firmware/aok-blind-bridge-$v" + aok::otaAsset(v).substr(16) + " site/firmware/" + aok::otaAsset(v)) != std::string::npos);
   }
+  // own remote ID: fixed offset from the hand remote's, never 0, the hand remote's or a followed one
+  auto none = [](uint8_t) { return false; };
+  CHECK(aok::pickOwnId(0x3F, none) == 0x99);
+  CHECK(aok::pickOwnId(0x3F, none) == aok::pickOwnId(0x3F, none));  // same remote, same ID after a re-pair
+  CHECK(aok::pickOwnId(0xA6, none) == 0x01);                         // wraps past 0
+  CHECK(aok::pickOwnId(0x3F, [](uint8_t id) { return id == 0x99 || id == 0x9A; }) == 0x9B);
+  // the own prefix and codes are only taken while no motor uses them
+  CHECK(aok::takeNewOwnIdentity(0) && !aok::takeNewOwnIdentity(1u << 2));
   if (failures) return 1;
-  std::printf("drift, host names and OTA variants ok\n");
+  std::printf("drift, host names, OTA variants and own ID ok\n");
   return 0;
 }

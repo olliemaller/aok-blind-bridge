@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.11.0] - 2026-12-14
+
+### Fixed
+- **Pairing to the bridge's own ID survives a new hand remote.** The own ID borrowed the hand remote's prefix and button codes every time it sent, so learning a different remote (after losing the old one, the case pairing is for) changed what the bridge sent, and motors paired to the own ID stopped answering. The bridge now keeps its own copy of the prefix and codes, taken when the first motor is paired, and saves it with the remote and in backups. Settings from 1.6.0 to 1.10.3 are carried over as they are.
+- **A channel only switches to the bridge's ID once you say the motor jogged.** Before, the channel switched as soon as the bridge sent the final Up, whether the motor took it or not; a motor that missed the pairing then ignored the bridge until *Use the hand remote's ID again*. The page now asks *It jogged* or *It didn't*. Until you answer, and after a restart, the channel keeps the hand remote's ID, which the motor still knows.
+- Nothing else is sent on a channel while it's being paired (a command from Home Assistant between P, P and Up would spoil the pairing), and a second pairing can't start while one runs.
+- Blinds whose channels are all on the bridge's own ID send and stay *online* in Home Assistant while the hand remote is forgotten or half learned.
+
+### Added
+- `POST /api/pair` takes `confirm` and `cancel`. The state's `pairing.confirm` is the channel waiting for an answer (0 for none).
+- Host test for picking the own ID (`test/test_logic.cpp`, `include/aok_pairing.h`).
+
 ## [1.10.3] - 2026-12-07
 
 ### Fixed

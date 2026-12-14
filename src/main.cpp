@@ -18,6 +18,7 @@
 #include <math.h>
 #include "aok_sun.h"
 #include "aok_drift.h"
+#include "aok_pairing.h"
 #include "aok_hosts.h"
 #include "aok_auth.h"
 #include "aok_variant.h"
@@ -36,7 +37,7 @@
 #include "somfy_rts.h"
 #include "web_ui_gz.h"
 
-#define FW_VERSION "1.10.3"
+#define FW_VERSION "1.11.0"
 #define PROJECT_URL "https://github.com/olliemaller/aok-blind-bridge"
 
 // HW-395 / ESP32 DevKit defaults (VSPI). Change in the web UI under Radio if wired differently.
@@ -113,10 +114,13 @@ struct RemoteCfg {
   // lets the bridge put a motor into pairing mode itself.
   bool haveProg = false;
   uint16_t progBase = 0;
-  // The bridge's own remote ID (same prefix and codes, different ID). Channels in
-  // ownMask have their motors paired to it, so they no longer need the hand remote.
+  // The bridge's own remote ID. Channels in ownMask have their motors paired to it, so they
+  // no longer need the hand remote. Its prefix and button codes are a copy of the hand
+  // remote's taken at pairing, so learning a different remote later doesn't change them.
   uint8_t ownId = 0;
   uint16_t ownMask = 0;
+  uint32_t ownPrefix = 0;
+  uint16_t ownBase[3] = {0, 0, 0};
   bool repeat = false;  // re-send hand-remote presses, for motors the remote barely reaches
 };
 
@@ -217,6 +221,7 @@ int pairChannel = 0;                 // 1-16 while a pairing runs
 uint8_t pairStage = 0;
 uint32_t pairAtMs = 0;
 String pairStatus = "idle";
+int pairConfirm = 0;                 // 1-16: Up was sent from the bridge's ID, waiting for "it jogged"
 WebSocketsServer ws(81);
 uint32_t lastWsPushMs = 0, lastWsRev = 0;
 aok::Action pressAction = aok::Action::Unknown;
@@ -434,6 +439,9 @@ void remoteToJson(JsonObject o) {
   o["prog"] = remote.haveProg ? hex(remote.progBase, 4) : "";
   o["own_id"] = remote.ownId ? hex(remote.ownId, 2) : "";
   o["own_channels"] = maskText(remote.ownMask);
+  o["own_prefix"] = remote.ownId ? hex(remote.ownPrefix, 6) : "";
+  JsonArray oc = o["own_codes"].to<JsonArray>();
+  if (remote.ownId) for (int a = 0; a < 3; ++a) oc.add(hex(remote.ownBase[a], 4));
   o["repeat"] = remote.repeat;
   JsonArray ex = o["extra"].to<JsonArray>();
   for (uint8_t k = 0; k < remote.extraCount; ++k) {
@@ -465,6 +473,11 @@ void remoteFromJson(JsonObjectConst o) {
   }
   if (o["own_id"].is<const char*>()) remote.ownId = parseHex(o["own_id"].as<String>()) & 0xFF;
   if (o["own_channels"].is<const char*>()) remote.ownMask = parseChannels(o["own_channels"].as<String>());
+  if (o["own_prefix"].is<const char*>()) remote.ownPrefix = parseHex(o["own_prefix"].as<String>()) & 0xFFFFFF;
+  if (o["own_codes"].is<JsonArrayConst>() && o["own_codes"].size() == 3)
+    for (int a = 0; a < 3; ++a) remote.ownBase[a] = parseHex(o["own_codes"][a] | "0");
+  // Saved by 1.6.0 to 1.10.x, which sent the own ID with the hand remote's prefix and codes.
+  if (o["own_id"].is<const char*>() && !o["own_prefix"].is<const char*>()) { remote.ownPrefix = remote.prefix; for (int a = 0; a < 3; ++a) remote.ownBase[a] = remote.base[a]; }
   if (o["repeat"].is<bool>()) remote.repeat = o["repeat"];
   if (o["extra"].is<JsonArrayConst>()) {
     remote.extraCount = 0;
@@ -792,16 +805,18 @@ bool transmitPayload(uint64_t payload, String& err) {
 bool sendAction(uint16_t mask, aok::Action action, String& err) {
   const int a = static_cast<int>(action);
   if (a > 2) { err = "unknown action"; return false; }
-  if (!remote.have[a]) { err = String("remote not learned yet: ") + aok::actionName(action); return false; }
   const char* name = action == aok::Action::Open ? "Up" : action == aok::Action::Close ? "Down" : "Stop";
   const uint16_t own = remote.ownId ? (mask & remote.ownMask) : 0, copied = mask & ~own;
+  // P, P, Up on a channel only works if nothing else is sent on that channel in between
+  if (pairChannel && (mask & (1u << (pairChannel - 1)))) { err = String("pairing channel ") + pairChannel + ": wait a few seconds"; return false; }
+  if (copied && !remote.have[a]) { err = String("remote not learned yet: ") + aok::actionName(action); return false; }
   if (copied) {
     LOGI("Sent %s on channel %s", name, maskText(copied).c_str());
     if (!transmitPayload(aok::makePayload(remote.prefix, remote.remoteId, copied, remote.base[a]), err)) return false;
   }
   if (own) {
     LOGI("Sent %s on channel %s (bridge's own ID)", name, maskText(own).c_str());
-    if (!transmitPayload(aok::makePayload(remote.prefix, remote.ownId, own, remote.base[a]), err)) return false;
+    if (!transmitPayload(aok::makePayload(remote.ownPrefix, remote.ownId, own, remote.ownBase[a]), err)) return false;
   }
   return true;
 }
@@ -1295,7 +1310,7 @@ void publishBlind(size_t i) {
   for (int k = 0; k < 4; ++k) if (cfg[i].presetPos[k] >= 0) pr.add(cfg[i].presetName[k] + " " + String(cfg[i].presetPos[k]) + "%");
   mqtt.publish(blindTopic(i, "lock").c_str(), st[i].locked ? "ON" : "OFF", true);
   if (cfg[i].tiltMs && st[i].tilt >= 0) mqtt.publish(blindTopic(i, "tilt").c_str(), String(st[i].tilt).c_str(), true);
-  mqtt.publish(blindTopic(i, "available").c_str(), (radioReady && (cfg[i].somfy || remoteComplete())) ? "online" : "offline", true);
+  mqtt.publish(blindTopic(i, "available").c_str(), (radioReady && (cfg[i].somfy || remoteComplete() || (remote.ownId && !(cfg[i].mask & ~remote.ownMask)))) ? "online" : "offline", true);
   publishJson(blindTopic(i, "attributes"), d);
   st[i].lastPublishMs = millis();
   st[i].dirty = false;
@@ -2231,7 +2246,7 @@ void buildState(JsonDocument& d, bool lite) {
   c["active"] = calIndex >= 0;
   if (calIndex >= 0) { c["id"] = cfg[calIndex].id; c["name"] = cfg[calIndex].name; c["direction"] = motionName(calMotion); c["elapsed_ms"] = millis() - calStartMs; }
   JsonObject pr = d["pairing"].to<JsonObject>();
-  pr["channel"] = pairChannel; pr["status"] = pairStatus;
+  pr["channel"] = pairChannel; pr["status"] = pairStatus; pr["confirm"] = pairConfirm;
   JsonObject so = d["somfy"].to<JsonObject>();
   so["status"] = somfyStatus;
   so["learning"] = somfyLearn >= 0 ? cfg[somfyLearn].id : "";
@@ -2679,10 +2694,11 @@ void stepPairing() {
     pairAtMs = millis() + 2500;
     return;
   }
-  if (!transmitPayload(aok::makePayload(remote.prefix, remote.ownId, mask, remote.base[0]), err)) { pairStatus = "failed: " + err; pairChannel = 0; return; }
-  remote.ownMask |= mask;
-  saveRemote();
-  pairStatus = String("sent Up from the bridge's ID on channel ") + pairChannel + ": if the motor jogged, it's paired";
+  if (!transmitPayload(aok::makePayload(remote.ownPrefix, remote.ownId, mask, remote.ownBase[0]), err)) { pairStatus = "failed: " + err; pairChannel = 0; return; }
+  // The motor can't tell us it took the ID, so the channel only switches once someone saw it jog.
+  // Until then (and after a restart) the bridge keeps using the hand remote's ID, which still works.
+  pairConfirm = pairChannel;
+  pairStatus = String("sent Up from the bridge's ID on channel ") + pairChannel + ": did the motor jog?";
   LOGI("Pairing: %s", pairStatus.c_str());
   pairChannel = 0;
   stateRev++;
@@ -2693,7 +2709,25 @@ void handlePairPost() {
   JsonDocument d; if (!bodyJson(d)) return;
   const String action = d["action"] | "";
   const int ch = d["channel"] | 0;
+  if (action == "confirm") {
+    if (!pairConfirm) { sendError("no pairing to confirm"); return; }
+    remote.ownMask |= 1u << (pairConfirm - 1);
+    saveRemote(); stateRev++;
+    pairStatus = String("paired: channel ") + pairConfirm + " now uses the bridge's ID";
+    LOGI("Pairing: %s", pairStatus.c_str());
+    pairConfirm = 0;
+    sendOk(); return;
+  }
+  if (action == "cancel") {
+    if (pairChannel || pairConfirm) {
+      pairStatus = String("not paired: channel ") + (pairChannel ? pairChannel : pairConfirm) + " keeps the hand remote's ID";
+      LOGI("Pairing: %s", pairStatus.c_str());
+    }
+    pairChannel = 0; pairConfirm = 0; stateRev++;
+    sendOk(); return;
+  }
   if (action == "forget") {
+    // Only the bridge changes: the motor still knows both IDs, so the hand remote's copy works again.
     if (ch >= 1 && ch <= 16) remote.ownMask &= ~(1u << (ch - 1)); else remote.ownMask = 0;
     saveRemote(); stateRev++; LOGI("Pairing: channel %s back to the hand remote's ID", ch ? String(ch).c_str() : "all");
     sendOk(); return;
@@ -2701,11 +2735,14 @@ void handlePairPost() {
   if (ch < 1 || ch > 16) { sendError("choose a channel 1-16"); return; }
   if (!remoteComplete()) { sendError("learn the remote first"); return; }
   if (anyMoving()) { sendError("wait until the blinds stop", 409); return; }
-  if (!remote.ownId) {
-    remote.ownId = static_cast<uint8_t>((remote.remoteId + 0x5A) & 0xFF);
-    while (remote.ownId == remote.remoteId || remote.ownId == 0 || remoteKnown(remote.prefix, remote.ownId)) remote.ownId++;
+  if (pairChannel) { sendError("a pairing is already running", 409); return; }
+  if (aok::takeNewOwnIdentity(remote.ownMask)) {
+    remote.ownId = aok::pickOwnId(remote.remoteId, [](uint8_t id) { return remoteKnown(remote.prefix, id); });
+    remote.ownPrefix = remote.prefix;
+    for (int a = 0; a < 3; ++a) remote.ownBase[a] = remote.base[a];
     saveRemote();
   }
+  pairConfirm = 0;
   pairChannel = ch;
   pairAtMs = millis();
   if (action == "auto") {

@@ -354,7 +354,7 @@ details summary{cursor:pointer;color:var(--text2);font-weight:500;font-size:13px
       <div class="card">
         <div class="hd"><h2>Pair motors to the bridge <span class="tag warn">Experimental</span></h2><span class="sp" id="pairTag"></span></div>
         <div class="bd small">
-          <p class="muted" style="margin-bottom:10px">Gives the bridge its own remote ID for a channel, so that motor keeps working from Home Assistant even if the hand remote is lost or replaced. The hand remote keeps working too. Not yet tested on every motor: if the motor doesn't jog at the end, nothing has changed.</p>
+          <p class="muted" style="margin-bottom:10px">Gives the bridge its own remote ID for a channel, so that motor keeps working from Home Assistant even if the hand remote is lost or replaced. The hand remote keeps working too. Not yet tested on every motor. The channel only switches to the bridge's ID once you confirm the motor jogged; until then nothing changes.</p>
           <div class="btns" style="margin-bottom:10px"><label class="field" style="margin:0"><span>Channel</span><select id="pairCh"></select></label></div>
           <p id="pairHow" style="margin-bottom:10px"></p>
           <div class="btns">
@@ -363,6 +363,10 @@ details summary{cursor:pointer;color:var(--text2);font-weight:500;font-size:13px
             <button class="btn ghost dng" onclick="pair('forget')">Use the hand remote's ID again</button>
           </div>
           <p class="small" id="pairMsg" style="margin-top:10px;min-height:21px"></p>
+          <div class="btns" id="pairAsk" style="display:none">
+            <button class="btn pri" onclick="pair('confirm')">It jogged: use the bridge's ID</button>
+            <button class="btn ghost" onclick="pair('cancel')">It didn't: keep the hand remote's ID</button>
+          </div>
         </div>
       </div>
       <div class="card">
@@ -997,6 +1001,7 @@ function drawRemote(){
     :'Press the <b>P</b> button on the back of the hand remote once (with that channel selected) so the bridge learns it, or press P twice yourself and then use <b>Pair now</b>.';
   $('btnPairAuto').disabled=!r.prog;
   $('pairMsg').textContent=S.pairing&&S.pairing.status&&S.pairing.status!='idle'?cap(S.pairing.status):'';
+  $('pairAsk').style.display=S.pairing&&S.pairing.confirm?'':'none';
   if(document.activeElement!==$('repeatSw'))$('repeatSw').checked=!!r.repeat;
   $('extraRemotes').innerHTML=(r.extra||[]).length?r.extra.map(x=>`Remote ${esc(x.remote_id)}`).join(' · '):'None yet.';
   // channel map
