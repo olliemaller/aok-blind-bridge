@@ -36,7 +36,7 @@
 - **Named positions, locks, windows and wind.** Up to four named positions per blind. Lock a blind so automations leave it alone. A window sensor can stop a blind closing, and a wind sensor retracts awnings.
 - **Safe moves.** Reversing a moving blind stops it first. A blind in an unknown position goes to the nearer end first, then to the %. A start-up delay per blind makes short moves accurate.
 - **Drift correction.** After 10 moves that stop part way (you can change the number, or set 0 to turn it off), the next move to fully open or closed waits the whole run time, so the end counts and the position is right again. With *Re-sync through an end stop* on, a part-way move goes to the nearer end first, then on to the position. That one is off by default, because you see the blind take the long way. Both are under *Settings → Device*.
-- **Pairs motors to its own remote ID (experimental)**, so a lost hand remote doesn't matter. This is the only experimental feature.
+- **Pairs motors to its own remote ID**, so a lost hand remote doesn't matter. The bridge keeps that ID if you learn a new remote, and a channel only switches to it after you confirm the motor jogged.
 - **Also:** a repeater for far motors, a frequency scan, tilt for venetian blinds, live page updates, an Ethernet build for the WT32-ETH01 and a build for ESP32-S3 boards.
 - **Follows more than one remote**, reports long presses, and shows the signal strength of each frame. After three crashes in a row it starts in safe mode, so the page and updates still work.
 - **Shows up in Home Assistant on its own** through MQTT discovery. You get a cover per blind, put in the room you set, plus a remote-button event entity for automations. For one "All blinds" entity in Home Assistant, add a cover group: *Settings → Devices & services → Helpers → Create helper → Group → Cover group*, and pick the blinds.
@@ -136,7 +136,7 @@ Go to *Settings → Firmware → Check for updates*. The page downloads the new 
 
 ## Tested with
 
-- Motolux roller blinds with an AC127-06L 6-channel remote. Learning, up, down, stop, positions and calibration all work.
+- Motolux roller blinds with an AC127-06L 6-channel remote. Learning, up, down, stop, positions, calibration and pairing to the bridge's own ID all work.
 - Not yet tested on real motors: the *All blinds* button (one frame with many channels), and remotes other than the AC127.
 
 ## Limits

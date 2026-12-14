@@ -8,6 +8,9 @@
 - Nothing else is sent on a channel while it's being paired (a command from Home Assistant between P, P and Up would spoil the pairing), and a second pairing can't start while one runs.
 - Blinds whose channels are all on the bridge's own ID send and stay *online* in Home Assistant while the hand remote is forgotten or half learned.
 
+### Changed
+- **Pairing to the bridge's own ID is no longer experimental.** Tested on Motolux motors with an AC127-06L remote: pairing, sending from the own ID, keeping it across a restart and after learning the remote again, and going back to the hand remote's ID. The ESPHome `aok_rf.pair` stays experimental.
+
 ### Added
 - `POST /api/pair` takes `confirm` and `cancel`. The state's `pairing.confirm` is the channel waiting for an answer (0 for none).
 - Host test for picking the own ID (`test/test_logic.cpp`, `include/aok_pairing.h`).

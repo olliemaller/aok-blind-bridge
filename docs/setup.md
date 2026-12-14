@@ -76,7 +76,7 @@ Each measurement is saved and added to the calibration log. Do it again any time
 
 ## Remote tab extras
 
-- **Pair motors to the bridge (experimental):** gives a channel the bridge's own remote ID, so the motor keeps working from Home Assistant if the hand remote is lost. Press **P** on the hand remote once so the bridge learns it, then **Pair automatically** (the motor jogs three times). Or press P twice on the hand remote yourself and use **Pair now**. When the motor has jogged a third time, press **It jogged**; only then does the bridge send that channel with its own ID. **Use the hand remote's ID again** changes only the bridge: the motor still knows both IDs.
+- **Pair motors to the bridge:** gives a channel the bridge's own remote ID, so the motor keeps working from Home Assistant if the hand remote is lost. Press **P** on the hand remote once so the bridge learns it, then **Pair automatically** (the motor jogs three times). Or press P twice on the hand remote yourself and use **Pair now**. When the motor has jogged a third time, press **It jogged**; only then does the bridge send that channel with its own ID. **Use the hand remote's ID again** changes only the bridge: the motor still knows both IDs.
 - **Repeat the hand remote:** the bridge sends every press again, for a motor at the edge of the remote's range.
 - **Frequency scan:** hold a remote button and press **Scan**. The bridge measures 433.42 to 434.42 MHz and offers to tune to where your remote is strongest.
 
