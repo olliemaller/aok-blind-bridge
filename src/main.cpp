@@ -18,7 +18,12 @@
 #include <math.h>
 #include "aok_sun.h"
 #include "aok_drift.h"
+#include "aok_firmware.h"
+#include "aok_hold.h"
+#include "aok_pairing.h"
+#include "aok_pins.h"
 #include "aok_hosts.h"
+#include "aok_request.h"
 #include "aok_auth.h"
 #include "aok_variant.h"
 #include <esp_system.h>
@@ -36,7 +41,7 @@
 #include "somfy_rts.h"
 #include "web_ui_gz.h"
 
-#define FW_VERSION "1.10.3"
+#define FW_VERSION "1.11.0"
 #define PROJECT_URL "https://github.com/olliemaller/aok-blind-bridge"
 
 // HW-395 / ESP32 DevKit defaults (VSPI). Change in the web UI under Radio if wired differently.
@@ -113,10 +118,13 @@ struct RemoteCfg {
   // lets the bridge put a motor into pairing mode itself.
   bool haveProg = false;
   uint16_t progBase = 0;
-  // The bridge's own remote ID (same prefix and codes, different ID). Channels in
-  // ownMask have their motors paired to it, so they no longer need the hand remote.
+  // The bridge's own remote ID. Channels in ownMask have their motors paired to it, so they
+  // no longer need the hand remote. Its prefix and button codes are a copy of the hand
+  // remote's taken at pairing, so learning a different remote later doesn't change them.
   uint8_t ownId = 0;
   uint16_t ownMask = 0;
+  uint32_t ownPrefix = 0;
+  uint16_t ownBase[3] = {0, 0, 0};
   bool repeat = false;  // re-send hand-remote presses, for motors the remote barely reaches
 };
 
@@ -151,10 +159,12 @@ struct BlindState {
   bool windLocked = false;     // an awning retracted for wind: locked until the wind drops
   int pending = -1;            // reverse requested while moving: go here once the motor has stopped
   uint32_t pendingAtMs = 0;
+  String queuedSource;         // who asked for `after` or `pending`; lastSource changes with every frame in between
   uint32_t lastPublishMs = 0;
   String lastSource = "none";
   bool dirty = true;
   uint8_t partials = 0;        // runs that stopped part way since the last end stop (drift correction)
+  uint16_t left = 0;           // group: channels that aren't part of this run (held, or since sent somewhere on their own)
 };
 
 struct HeardFrame {
@@ -196,7 +206,6 @@ BlindState st[kMaxBlinds];
 size_t blindCount = 0;
 
 Preferences prefs;
-WebServer web(80);
 DNSServer dns;
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
@@ -217,6 +226,7 @@ int pairChannel = 0;                 // 1-16 while a pairing runs
 uint8_t pairStage = 0;
 uint32_t pairAtMs = 0;
 String pairStatus = "idle";
+int pairConfirm = 0;                 // 1-16: Up was sent from the bridge's ID, waiting for "it jogged"
 WebSocketsServer ws(81);
 uint32_t lastWsPushMs = 0, lastWsRev = 0;
 aok::Action pressAction = aok::Action::Unknown;
@@ -355,6 +365,85 @@ void logf(char level, const char* fmt, ...) {
 #define LOGW(...) logf('W', __VA_ARGS__)
 #define LOGE(...) logf('E', __VA_ARGS__)
 
+void updateMotion();
+void sendError(const String& msg, int code);
+
+// What the web server reads a request through: RequestGuard decides how much and how long.
+class GuardedClient : public WiFiClient {
+ public:
+  explicit GuardedClient(const WiFiClient& c) : WiFiClient(c), guard(millis()) { Stream::setTimeout(aok::RequestGuard::kMaxMs + 1000); }
+  int available() override {
+    const int n = WiFiClient::available();
+    // Refused: more than the web server can set aside, so it gives up at once instead of waiting 5 s.
+    if (n <= 0 && wait()) return 0;
+    if (guard.late(millis())) return INT_MAX;
+    return static_cast<int>(min<size_t>(n, guard.left()));
+  }
+  int read() override {
+    if (!guard.late(millis()) && guard.left()) {
+      const int c = WiFiClient::read();
+      if (c < 0) { if (wait()) return -1; }
+      else if (guard.take(static_cast<char>(c), millis())) return c;
+    }
+    Stream::setTimeout(0);  // nothing more is coming: don't let the web server wait for it
+    return -1;
+  }
+  aok::RequestGuard guard;
+
+ private:
+  bool wait() {  // false when there's nothing left to wait for
+    if (!connected()) guard.refuse(400, "the connection was closed");
+    if (guard.late(millis())) return false;
+    updateMotion();  // blinds still stop on time
+    delay(1);
+    return true;
+  }
+};
+
+class BridgeServer : public WebServer {
+ public:
+  using WebServer::WebServer;
+  aok::RequestGuard* guard = nullptr;  // the request being read
+
+  // The framework's handleClient(), reading through a GuardedClient.
+  void handleClient() override {
+    if (_currentStatus == HC_NONE) {
+      _currentClient = _server.available();
+      if (!_currentClient) { if (_nullDelay) delay(1); return; }
+      _currentStatus = HC_WAIT_READ;
+      _statusChange = millis();
+    }
+    if (_currentClient.connected()) {
+      if (!_currentClient.available()) {
+        if (millis() - _statusChange <= HTTP_MAX_DATA_WAIT) { yield(); return; }
+      } else {
+        GuardedClient in(_currentClient);
+        guard = &in.guard;
+        const bool complete = _parseRequest(in);
+        guard = nullptr;
+        _currentClient.setTimeout(HTTP_MAX_SEND_WAIT / 1000);
+        _contentLength = CONTENT_LENGTH_NOT_SET;
+        if (in.guard.refused()) {
+          LOGW("Web request refused: %s", in.guard.why());
+          if (_currentClient.connected()) sendError(in.guard.why(), in.guard.code());
+          // Closing with unread data resets the connection, and the browser may never see that answer.
+          uint8_t rest[256];
+          for (uint32_t began = millis(), last = began; millis() - began < 1000 && millis() - last < 100 && _currentClient.connected(); updateMotion()) {
+            if (_currentClient.available() && _currentClient.read(rest, sizeof(rest)) > 0) last = millis(); else delay(1);
+          }
+        } else if (complete) {
+          _handleRequest();
+        }
+      }
+    }
+    _currentClient = WiFiClient();
+    _currentStatus = HC_NONE;
+    _currentUpload.reset();
+    _currentRaw.reset();
+  }
+};
+BridgeServer web(80);
+
 // what a received frame was, including buttons the bridge doesn't act on
 const char* frameKind(const aok::Frame& f) {
   switch ((f.command >> 8) & 0xFF) {
@@ -434,6 +523,9 @@ void remoteToJson(JsonObject o) {
   o["prog"] = remote.haveProg ? hex(remote.progBase, 4) : "";
   o["own_id"] = remote.ownId ? hex(remote.ownId, 2) : "";
   o["own_channels"] = maskText(remote.ownMask);
+  o["own_prefix"] = remote.ownId ? hex(remote.ownPrefix, 6) : "";
+  JsonArray oc = o["own_codes"].to<JsonArray>();
+  if (remote.ownId) for (int a = 0; a < 3; ++a) oc.add(hex(remote.ownBase[a], 4));
   o["repeat"] = remote.repeat;
   JsonArray ex = o["extra"].to<JsonArray>();
   for (uint8_t k = 0; k < remote.extraCount; ++k) {
@@ -465,6 +557,11 @@ void remoteFromJson(JsonObjectConst o) {
   }
   if (o["own_id"].is<const char*>()) remote.ownId = parseHex(o["own_id"].as<String>()) & 0xFF;
   if (o["own_channels"].is<const char*>()) remote.ownMask = parseChannels(o["own_channels"].as<String>());
+  if (o["own_prefix"].is<const char*>()) remote.ownPrefix = parseHex(o["own_prefix"].as<String>()) & 0xFFFFFF;
+  if (o["own_codes"].is<JsonArrayConst>() && o["own_codes"].size() == 3)
+    for (int a = 0; a < 3; ++a) remote.ownBase[a] = parseHex(o["own_codes"][a] | "0");
+  // Saved by 1.6.0 to 1.10.x, which sent the own ID with the hand remote's prefix and codes.
+  if (o["own_id"].is<const char*>() && !o["own_prefix"].is<const char*>()) { remote.ownPrefix = remote.prefix; for (int a = 0; a < 3; ++a) remote.ownBase[a] = remote.base[a]; }
   if (o["repeat"].is<bool>()) remote.repeat = o["repeat"];
   if (o["extra"].is<JsonArrayConst>()) {
     remote.extraCount = 0;
@@ -529,24 +626,24 @@ uint32_t newSomfyAddress(const BlindCfg* list, size_t n) {
   }
 }
 
-void blindToJson(size_t i, JsonObject o) {
-  o["id"] = cfg[i].id; o["name"] = cfg[i].name; o["channels"] = maskText(cfg[i].mask);
-  o["open_ms"] = cfg[i].openMs; o["close_ms"] = cfg[i].closeMs; o["invert"] = cfg[i].invert;
-  o["start_ms"] = cfg[i].startMs;
-  o["tilt_ms"] = cfg[i].tiltMs;
+void blindToJson(const BlindCfg& b, JsonObject o) {
+  o["id"] = b.id; o["name"] = b.name; o["channels"] = maskText(b.mask);
+  o["open_ms"] = b.openMs; o["close_ms"] = b.closeMs; o["invert"] = b.invert;
+  o["start_ms"] = b.startMs;
+  o["tilt_ms"] = b.tiltMs;
   JsonArray pr = o["presets"].to<JsonArray>();
   for (int k = 0; k < 4; ++k) {
-    if (cfg[i].presetPos[k] < 0) continue;
+    if (b.presetPos[k] < 0) continue;
     JsonObject x = pr.add<JsonObject>();
-    x["name"] = cfg[i].presetName[k]; x["position"] = cfg[i].presetPos[k];
+    x["name"] = b.presetName[k]; x["position"] = b.presetPos[k];
   }
-  o["favourite"] = cfg[i].favourite; o["device_class"] = cfg[i].deviceClass; o["room"] = cfg[i].room;
-  o["type"] = cfg[i].somfy ? "somfy" : "aok";
-  if (cfg[i].somfy) {
-    o["somfy_address"] = hex(cfg[i].somfyAddr, 6);
-    o["somfy_code"] = somfyCode(cfg[i].somfyAddr);
+  o["favourite"] = b.favourite; o["device_class"] = b.deviceClass; o["room"] = b.room;
+  o["type"] = b.somfy ? "somfy" : "aok";
+  if (b.somfy) {
+    o["somfy_address"] = hex(b.somfyAddr, 6);
+    o["somfy_code"] = somfyCode(b.somfyAddr);
     JsonArray r = o["somfy_remotes"].to<JsonArray>();
-    for (uint8_t k = 0; k < cfg[i].somfyRemoteCount; ++k) r.add(hex(cfg[i].somfyRemote[k], 6));
+    for (uint8_t k = 0; k < b.somfyRemoteCount; ++k) r.add(hex(b.somfyRemote[k], 6));
   }
 }
 
@@ -560,7 +657,10 @@ uint16_t parseChannels(const String& text) {
   return mask;
 }
 
-bool blindsFromJson(JsonArrayConst arr, String& err) {
+constexpr size_t kMaxSaved = 3999;  // the flash store drops a longer text without saying so
+
+// checkOnly: say whether it would work, and change nothing
+bool blindsFromJson(JsonArrayConst arr, String& err, bool checkOnly = false) {
   BlindCfg next[kMaxBlinds];
   size_t n = 0;
   for (JsonObjectConst o : arr) {
@@ -605,7 +705,7 @@ bool blindsFromJson(JsonArrayConst arr, String& err) {
       b.presetPos[k++] = pos;
     }
     b.favourite = o["favourite"] | -1;
-    if (b.favourite > 100) b.favourite = 100;
+    b.favourite = constrain(b.favourite, -1, 100);
     b.deviceClass = o["device_class"] | "shade";
     b.room = o["room"] | "";
     b.room.trim();
@@ -615,6 +715,12 @@ bool blindsFromJson(JsonArrayConst arr, String& err) {
         if (next[k].somfy && b.somfyAddr && next[k].somfyAddr == b.somfyAddr) { err = b.name + ": same Somfy address as " + next[k].name; return false; }
     }
     next[n++] = b;
+  }
+  if (checkOnly) {
+    JsonDocument saved;
+    for (size_t i = 0; i < n; ++i) blindToJson(next[i], saved.add<JsonObject>());
+    if (measureJson(saved) > kMaxSaved) { err = "too much to save: use shorter names or fewer presets"; return false; }
+    return true;
   }
   for (size_t i = 0; i < n; ++i) {
     if (next[i].somfy && !next[i].somfyAddr) next[i].somfyAddr = newSomfyAddress(next, n);
@@ -639,7 +745,7 @@ bool blindsFromJson(JsonArrayConst arr, String& err) {
 
 void saveBlinds() {
   JsonDocument d; JsonArray a = d.to<JsonArray>();
-  for (size_t i = 0; i < blindCount; ++i) blindToJson(i, a.add<JsonObject>());
+  for (size_t i = 0; i < blindCount; ++i) blindToJson(cfg[i], a.add<JsonObject>());
   String s; serializeJson(d, s); prefs.putString("blinds", s);
 }
 
@@ -792,16 +898,18 @@ bool transmitPayload(uint64_t payload, String& err) {
 bool sendAction(uint16_t mask, aok::Action action, String& err) {
   const int a = static_cast<int>(action);
   if (a > 2) { err = "unknown action"; return false; }
-  if (!remote.have[a]) { err = String("remote not learned yet: ") + aok::actionName(action); return false; }
   const char* name = action == aok::Action::Open ? "Up" : action == aok::Action::Close ? "Down" : "Stop";
   const uint16_t own = remote.ownId ? (mask & remote.ownMask) : 0, copied = mask & ~own;
+  // P, P, Up on a channel only works if nothing else is sent on that channel in between
+  if (pairChannel && (mask & (1u << (pairChannel - 1)))) { err = String("pairing channel ") + pairChannel + ": wait a few seconds"; return false; }
+  if (copied && !remote.have[a]) { err = String("remote not learned yet: ") + aok::actionName(action); return false; }
   if (copied) {
     LOGI("Sent %s on channel %s", name, maskText(copied).c_str());
     if (!transmitPayload(aok::makePayload(remote.prefix, remote.remoteId, copied, remote.base[a]), err)) return false;
   }
   if (own) {
     LOGI("Sent %s on channel %s (bridge's own ID)", name, maskText(own).c_str());
-    if (!transmitPayload(aok::makePayload(remote.prefix, remote.ownId, own, remote.base[a]), err)) return false;
+    if (!transmitPayload(aok::makePayload(remote.ownPrefix, remote.ownId, own, remote.ownBase[a]), err)) return false;
   }
   return true;
 }
@@ -888,6 +996,7 @@ void beginMotion(size_t i, Motion m, int target, bool autoStop, const String& so
   s.durMs = static_cast<uint32_t>(abs(s.target - cur)) * travelMs(i, m) / 100 + cfg[i].startMs;
   if (!autoStop) s.durMs += 1500;  // endpoint runs: motor stops itself at its limit
   s.autoStop = autoStop;
+  s.left = 0;
   s.lastSource = source;
   s.dirty = true;
 }
@@ -916,7 +1025,29 @@ void applyOne(size_t j, aok::Action action, const String& source, bool commander
     beginMotion(j, m, m == Motion::Opening ? 100 : 0, false, source);
 }
 
+// Takes these channels out of the press the repeater still has to send; the others still get it, from the same remote.
+void trimRepeat(uint16_t mask) {
+  const aok::Frame f = aok::splitPayload(repeatPayload);
+  if (!repeatPayload || !(f.mask & mask)) return;
+  const uint16_t rest = f.mask & ~mask;
+  repeatPayload = rest ? aok::makePayload(f.prefix, f.remoteId, rest, aok::deriveBase(f.remoteId, f.mask, f.command)) : 0;
+}
+
+// A new move on these channels replaces what was waiting there, except an awning's way in for wind.
+// A group run or waiting group move they were part of goes on without them.
+// `own`: channels the group's Stop just left out, so a press waiting for them still goes out.
+void replaceQueued(uint16_t mask, const String& source, uint16_t own = 0) {
+  for (size_t j = 0; j < blindCount; ++j) {
+    BlindState& s = st[j];
+    if (inMask(j, mask)) { if (s.queuedSource != "wind") s.pending = s.after = -1; }
+    else if (isGroup(j) && (s.motion != Motion::Stopped || s.pending >= 0)) s.left |= mask & cfg[j].mask;
+  }
+  if (source != "hand_remote") trimRepeat(mask & ~own);
+}
+
 void applyAction(uint16_t mask, aok::Action action, const String& source, int commander, int commanderTarget) {
+  if (action != aok::Action::Stop) replaceQueued(mask, source);
+  else if (aok::splitPayload(repeatPayload).action != aok::Action::Stop) trimRepeat(mask);  // an older Up or Down would undo this Stop
   for (size_t j = 0; j < blindCount; ++j) {
     if (!inMask(j, mask)) continue;
     applyOne(j, action, source, static_cast<int>(j) == commander, commanderTarget);
@@ -932,30 +1063,107 @@ void blindApply(size_t i, aok::Action action, const String& source, int commande
   requestPositionSave();
 }
 
+// Sends for blind i and moves the positions to match, leaving out `skip` (channels of a group that stay as they are).
+bool driveBlind(size_t i, aok::Action a, uint16_t skip, const String& source, int target, String& err) {
+  skip &= cfg[i].mask;
+  if (!skip) {
+    if (!blindSend(i, a, err)) return false;
+    blindApply(i, a, source, target);
+    return true;
+  }
+  const uint16_t rest = cfg[i].mask & ~skip;
+  if (rest) {
+    if (!sendAction(rest, a, err)) return false;
+    applyAction(rest, a, source, -1, -1);
+  }
+  applyOne(i, a, source, true, target);  // the group itself, which `rest` doesn't cover
+  requestPositionSave();
+  return true;
+}
+
 // Blinds that can stop part way: A-OK needs the learned Stop button; Somfy uses My.
 bool canStop(size_t i) { return cfg[i].somfy || remote.have[2]; }
 
-bool groupPosition(size_t g, int& pos, Motion& motion);
-bool stopBlind(size_t i, const String& source, String& err);
+bool groupPosition(size_t g, int& pos, Motion& motion, uint16_t skip = 0);
+bool stopBlind(size_t i, const String& source, String& err, uint16_t skip = 0);
 
-bool moveTo(size_t i, int target, const String& source, String& err) {
+// Why blind i mustn't move, or nullptr. The wind alarm itself gets past everything.
+const char* holdReason(size_t i, Motion m, const String& source, bool partWay = false) {
+  if (source == "wind" || !aok::isHeld(st[i].locked, st[i].windLocked, st[i].interlock, m == Motion::Closing, partWay)) return nullptr;
+  return st[i].windLocked ? "retracted for wind: it only closes, all the way, until the wind drops"
+       : st[i].locked ? "locked: unlock it first" : "the window or door is open: it won't close until it's shut";
+}
+
+// The channels a frame has to leave out because a blind on them is held; `names` gets which and why.
+// `all`: the frame is for every blind, so any held blind counts (see heldPart for the usual rule).
+uint16_t heldChannels(uint16_t frame, aok::Action rf, const String& source, String* names = nullptr, bool all = false, bool partWay = false) {
+  uint16_t held = 0;
+  for (size_t j = 0; j < blindCount; ++j) {
+    if (cfg[j].somfy || !holdReason(j, motionFor(j, rf), source, partWay)) continue;
+    const uint16_t part = all ? frame & cfg[j].mask : aok::heldPart(frame, cfg[j].mask);
+    if (part && names) *names += (names->length() ? ", " : "") + cfg[j].name + (st[j].windLocked ? " (wind)" : st[j].locked ? " (locked)" : " (window open)");
+    held |= part;
+  }
+  return held;
+}
+
+// Moving to `target` would close a blind whose window is open.
+bool windowBlocks(size_t i, int target, const String& source, String& err) {
+  const int now = estimate(i);
+  const char* why = now < 0 || target < now ? holdReason(i, Motion::Closing, source) : nullptr;
+  if (why) err = why;
+  return why;
+}
+
+// Stop also drops the moves that were waiting on these channels: a reversal in its pause, the second
+// leg of a two-part move, and a hand remote press the repeater hasn't sent on yet. An awning waiting to
+// come in for wind still does, unless the Stop is for that awning itself (stopBlind).
+void cancelQueued(uint16_t mask) {
+  for (size_t i = 0; i < blindCount; ++i) if ((cfg[i].mask & mask) && st[i].queuedSource != "wind") st[i].pending = st[i].after = -1;
+  if (aok::splitPayload(repeatPayload).action != aok::Action::Stop) trimRepeat(mask);
+}
+
+// The channels among `mask` whose blind is moving; `in`: only awnings on their way in for wind.
+uint16_t movingChannels(uint16_t mask, bool in) {
+  uint16_t moving = 0;
+  for (size_t j = 0; j < blindCount; ++j)
+    if (inMask(j, mask) && (in ? st[j].windLocked && st[j].motion == Motion::Closing : st[j].motion != Motion::Stopped)) moving |= cfg[j].mask;
+  return moving;
+}
+
+// On success `err` can still hold a note: the blinds of a group that were left out.
+// `skip`: channels of a group that have since had a move of their own.
+bool moveTo(size_t i, int target, const String& source, String& err, uint16_t skip = 0) {
   target = clampPos(target);
-  if (st[i].interlock && source != "wind") {
-    const int now = estimate(i);
-    if (now < 0 || target < now) { err = "the window or door is open: it won't close until it's shut"; return false; }
-  }
-  int gp; Motion gm;
-  if (isGroup(i) && groupPosition(i, gp, gm) && gm == Motion::Stopped && st[i].motion == Motion::Stopped) {
-    st[i].position = st[i].startPos = gp;  // a group starts from where its members actually are
-  }
+  // Checked here as well as in handleBlindCommand, for moves that waited while something changed.
+  // The wind lets an awning close, but only all the way.
+  if (const char* why = holdReason(i, st[i].windLocked && !target ? Motion::Closing : Motion::Stopped, source)) { err = why; return false; }
+  if (windowBlocks(i, target, source, err)) return false;
+  // A group moves the members that are free to and leaves the held ones out, position included.
+  uint16_t hold = skip | heldChannels(cfg[i].mask, target ? aok::Action::Unknown : rfFor(i, Motion::Closing), source);
+  const auto startFromMembers = [&] {  // a group starts from where its members actually are
+    int gp; Motion gm;
+    if (isGroup(i) && st[i].motion == Motion::Stopped && groupPosition(i, gp, gm, hold) && gm == Motion::Stopped) st[i].position = st[i].startPos = gp;
+  };
+  startFromMembers();
   int cur = estimate(i);
+  const auto direction = [&] { return (cur < 0 ? target >= 50 : target > cur) ? Motion::Opening : Motion::Closing; };
+  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source, nullptr, false, target > 0);
+  startFromMembers();
+  cur = estimate(i);
+  if (cfg[i].mask && !(cfg[i].mask & ~hold)) { err = "every blind in it is locked or held"; return false; }
   st[i].after = -1;
+  st[i].pending = -1;  // this move replaces one that was waiting
+  String names;
+  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source, &names, false, target > 0);
+  if (names.length()) err = "left out: " + names;
   if (cur < 0 && target > 0 && target < 100) {
     // Position unknown: run to the nearer end first (a reference run), then on to the target.
     if (!canStop(i)) { err = "learn the Stop button first"; return false; }
     const int end = target >= 50 ? 100 : 0;
-    if (!moveTo(i, end, source, err)) return false;
+    if (!moveTo(i, end, source, err, skip)) return false;
     st[i].after = target;
+    st[i].queuedSource = source;
     LOGI("%s: position unknown, running to %s first", cfg[i].name.c_str(), end ? "open" : "closed");
     return true;
   }
@@ -964,21 +1172,25 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
     const Motion want = target > cur ? Motion::Opening : Motion::Closing;
     if (want != st[i].motion) {
       // Reversing a running tubular motor in one step strains it: stop, pause, then go.
-      if (!stopBlind(i, source, err)) return false;
+      // Everything on this run stops, held since or not; what went its own way, or is coming in for wind, doesn't.
+      const uint16_t own = st[i].left | movingChannels(cfg[i].mask, true);
+      if (!stopBlind(i, source, err, own)) return false;
+      replaceQueued(cfg[i].mask, source, own);
       st[i].pending = target;
       st[i].pendingAtMs = millis() + kReversePauseMs;
-      st[i].lastSource = source;
+      st[i].queuedSource = source;
+      st[i].left = 0;
       return true;
     }
   }
-  st[i].pending = -1;
   // Drift correction: after enough part-way runs, re-sync at an end stop (see aok_drift.h).
   const aok::Resync plan = aok::resyncPlan(st[i].partials, net.resyncEvery, target, net.resyncThrough);
   if (plan == aok::Resync::ViaEnd && cur >= 0 && st[i].motion == Motion::Stopped && !st[i].interlock && canStop(i)) {
     const int end = aok::resyncEnd(cur, target);
     if (cur != end) {
-      if (!moveTo(i, end, source, err)) return false;
+      if (!moveTo(i, end, source, err, skip)) return false;
       st[i].after = target;
+      st[i].queuedSource = source;
       LOGI("%s: %u part-way moves, re-syncing at %s on the way", cfg[i].name.c_str(), static_cast<unsigned>(st[i].partials), end ? "open" : "closed");
       return true;
     }
@@ -986,8 +1198,13 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
   if (cur < 0) cur = target == 100 ? 0 : 100;
   const Motion m = target > cur ? Motion::Opening : Motion::Closing;
   if (target > 0 && target < 100 && !canStop(i)) { err = "learn the Stop button first"; return false; }
-  if (!blindSend(i, rfFor(i, m), err)) return false;
-  blindApply(i, rfFor(i, m), source, target);
+  if (hold) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
+  // Held since this group's run began: the new run won't stop them any more, so they stop here.
+  const uint16_t stray = st[i].motion == Motion::Stopped ? 0 : movingChannels(hold & ~st[i].left & ~movingChannels(hold, true), false);
+  if (String e; stray && !sendAction(stray, aok::Action::Stop, e)) LOGW("%s: %s", cfg[i].name.c_str(), e.c_str());
+  else if (stray) applyAction(stray, aok::Action::Stop, source, -1, -1);
+  if (!driveBlind(i, rfFor(i, m), hold, source, target, err)) return false;
+  st[i].left = hold;
   if (plan == aok::Resync::AtEnd && !st[i].autoStop) {
     // The estimate may be off, so give the motor the whole travel time to reach its limit
     // before the position counts as the end (and before any move that follows).
@@ -997,7 +1214,7 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
   return true;
 }
 
-bool stopBlind(size_t i, const String& source, String& err) {
+bool stopBlind(size_t i, const String& source, String& err, uint16_t skip) {
   st[i].pending = -1;
   st[i].after = -1;
   if (cfg[i].somfy && st[i].motion == Motion::Stopped) {
@@ -1005,14 +1222,13 @@ bool stopBlind(size_t i, const String& source, String& err) {
     haltMotion(i, source);
     return true;
   }
-  if (!blindSend(i, aok::Action::Stop, err)) return false;
-  blindApply(i, aok::Action::Stop, source, -1);
-  return true;
+  return driveBlind(i, aok::Action::Stop, skip, source, -1, err);
 }
 
 // Somfy "My" position: the motor goes there by itself when it's stopped and gets My.
 bool somfyFavourite(size_t i, const String& source, String& err) {
   if (st[i].motion != Motion::Stopped) return moveTo(i, cfg[i].favourite, source, err);
+  if (windowBlocks(i, cfg[i].favourite, source, err)) return false;
   if (!sendSomfy(i, somfy::Command::My, 4, err)) return false;
   int cur = estimate(i);
   if (cur == cfg[i].favourite) return true;
@@ -1024,11 +1240,11 @@ bool somfyFavourite(size_t i, const String& source, String& err) {
 }
 
 // members of a group = other blinds whose channels are a subset of the group's channels
-bool groupPosition(size_t g, int& pos, Motion& motion) {
+bool groupPosition(size_t g, int& pos, Motion& motion, uint16_t skip) {
   int sum = 0, count = 0;
   bool opening = false, closing = false;
   for (size_t j = 0; j < blindCount; ++j) {
-    if (j == g || !inMask(j, cfg[g].mask) || cfg[j].mask == cfg[g].mask) continue;
+    if (j == g || !inMask(j, cfg[g].mask) || cfg[j].mask == cfg[g].mask || (cfg[j].mask & skip)) continue;
     const int p = estimate(j);
     if (p < 0) return false;
     sum += p; count++;
@@ -1295,7 +1511,7 @@ void publishBlind(size_t i) {
   for (int k = 0; k < 4; ++k) if (cfg[i].presetPos[k] >= 0) pr.add(cfg[i].presetName[k] + " " + String(cfg[i].presetPos[k]) + "%");
   mqtt.publish(blindTopic(i, "lock").c_str(), st[i].locked ? "ON" : "OFF", true);
   if (cfg[i].tiltMs && st[i].tilt >= 0) mqtt.publish(blindTopic(i, "tilt").c_str(), String(st[i].tilt).c_str(), true);
-  mqtt.publish(blindTopic(i, "available").c_str(), (radioReady && (cfg[i].somfy || remoteComplete())) ? "online" : "offline", true);
+  mqtt.publish(blindTopic(i, "available").c_str(), (radioReady && (cfg[i].somfy || remoteComplete() || (remote.ownId && !(cfg[i].mask & ~remote.ownMask)))) ? "online" : "offline", true);
   publishJson(blindTopic(i, "attributes"), d);
   st[i].lastPublishMs = millis();
   st[i].dirty = false;
@@ -1323,28 +1539,31 @@ bool allBlinds(String cmd, const String& source, String& err) {
   uint16_t normal = 0, reversed = 0;
   for (size_t i = 0; i < blindCount; ++i) (cfg[i].invert ? reversed : normal) |= cfg[i].mask;
   reversed &= ~normal;
+  const aok::Action flip = a == aok::Action::Open ? aok::Action::Close : a == aok::Action::Close ? aok::Action::Open : a;
+  if (a == aok::Action::Stop) cancelQueued(normal | reversed);
   // Locked blinds, awnings held for wind and (when closing) blinds with the window open sit this one out.
-  uint16_t held = 0;
-  if (a != aok::Action::Stop)
-    for (size_t i = 0; i < blindCount; ++i)
-      if ((st[i].locked && source != "wind") || st[i].windLocked || (a == aok::Action::Close && st[i].interlock)) held |= cfg[i].mask;
-  normal &= ~held; reversed &= ~held;
-  if (held) LOGI("All blinds: leaving out channel %s (locked, wind or window open)", maskText(held).c_str());
+  String names;
+  if (a != aok::Action::Stop) {
+    const uint16_t held = heldChannels(normal, a, source, &names, true) | heldChannels(reversed, flip, source, &names, true);
+    normal &= ~held; reversed &= ~held;
+  }
   // Somfy motors each get their own frame
-  bool somfyMoved = false, somfyHeld = false;
+  bool somfyMoved = false;
   for (size_t i = 0; i < blindCount; ++i) {
     if (!cfg[i].somfy) continue;
-    if (a != aok::Action::Stop && ((st[i].locked && source != "wind") || st[i].windLocked || (a == aok::Action::Close && st[i].interlock))) { somfyHeld = true; continue; }
+    if (a != aok::Action::Stop && holdReason(i, a == aok::Action::Close ? Motion::Closing : Motion::Opening, source)) { names += (names.length() ? ", " : "") + cfg[i].name; continue; }
+    // its motor is already stopped, waiting to come in for wind
+    if (a == aok::Action::Stop && st[i].motion == Motion::Stopped && st[i].pending >= 0 && st[i].queuedSource == "wind") continue;
     String e;
     const bool ok = a == aok::Action::Stop ? stopBlind(i, source, e) : moveTo(i, a == aok::Action::Open ? 100 : 0, source, e);
     if (ok) somfyMoved = true; else LOGW("%s: %s", cfg[i].name.c_str(), e.c_str());
   }
+  if (names.length()) { err = "left out: " + names; LOGW("All blinds: %s", err.c_str()); }
   if (!normal && !reversed) {
     if (somfyMoved) { LOGI("All blinds: %s (%s)", cmd.c_str(), source.c_str()); return true; }
-    err = (held || somfyHeld) ? "every blind is locked or held" : "no blinds set up";
+    err = names.length() ? "every blind is locked or held" : "no blinds set up";
     return false;
   }
-  const aok::Action flip = a == aok::Action::Open ? aok::Action::Close : a == aok::Action::Close ? aok::Action::Open : a;
   if (normal) { if (!sendAction(normal, a, err)) return false; applyAction(normal, a, source, -1, -1); }
   if (reversed) { if (!sendAction(reversed, flip, err)) return false; applyAction(reversed, flip, source, -1, -1); }
   LOGI("All blinds: %s (%s)", cmd.c_str(), source.c_str());
@@ -1371,7 +1590,8 @@ void onMqtt(char* t, byte* payload, unsigned int len) {
         st[i].dirty = true;
         LOGI("%s: window %s", cfg[i].name.c_str(), open ? "open, closing blocked" : "shut");
         String err;
-        if (open && st[i].motion == Motion::Closing) stopBlind(i, "interlock", err);
+        // an awning coming in for wind keeps going, also when it's part of this group
+        if (open && st[i].motion == Motion::Closing && !st[i].windLocked) stopBlind(i, "interlock", err, movingChannels(cfg[i].mask, true));
       }
       return;
     }
@@ -1388,8 +1608,7 @@ void onMqtt(char* t, byte* payload, unsigned int len) {
 
 void ensureMqtt() {
   if (safeMode) return;
-  if (apMode && WiFi.status() != WL_CONNECTED) return;
-  if (WiFi.status() != WL_CONNECTED || !net.mqttHost.length() || mqtt.connected()) return;
+  if (!netUp() || !net.mqttHost.length() || mqtt.connected()) return;
   if (lastMqttTryMs && millis() - lastMqttTryMs < mqttRetryMs) return;
   // Connecting can block for seconds when the broker is down; a blind waiting for its
   // timed Stop must never wait behind it.
@@ -1437,9 +1656,9 @@ bool handleBlindCommand(size_t i, String cmd, const String& source, String& err)
   if (cmd.indexOf(':') > 0) { arg = cmd.substring(cmd.indexOf(':') + 1); arg.trim(); cmd = cmd.substring(0, cmd.indexOf(':')); }
   cmd.toUpperCase();
   if (cmd == "LOCK" || cmd == "UNLOCK") { setLock(i, cmd == "LOCK"); return true; }
-  const bool moving = cmd != "STOP" && cmd != "SYNC_OPEN" && cmd != "SYNC_CLOSE";
-  if (moving && st[i].windLocked && source != "wind") { err = "retracted for wind: it moves again when the wind drops"; return false; }
-  if (moving && st[i].locked && source != "wind") { err = "locked: unlock it first"; return false; }
+  const bool moving = cmd != "STOP" && cmd != "SYNC_OPEN" && cmd != "SYNC_CLOSE" && cmd != "PRESET";  // a preset comes back here as a position
+  const bool in = st[i].windLocked && (cmd == "CLOSE" || cmd == "0");
+  if (const char* why = moving ? holdReason(i, in ? Motion::Closing : Motion::Stopped, source) : nullptr) { err = why; return false; }
   if (cmd == "TILT") {
     // Turn the slats: a short run in the right direction, timed from tilt_ms, then Stop.
     if (!cfg[i].tiltMs) { err = "this blind has no tilt time set"; return false; }
@@ -1463,7 +1682,7 @@ bool handleBlindCommand(size_t i, String cmd, const String& source, String& err)
   }
   if (cmd == "OPEN") return moveTo(i, 100, source, err);
   if (cmd == "CLOSE") return moveTo(i, 0, source, err);
-  if (cmd == "STOP") return stopBlind(i, source, err);
+  if (cmd == "STOP") { cancelQueued(cfg[i].mask); return stopBlind(i, source, err); }
   if (cmd == "FAVOURITE" || cmd == "FAVORITE") {
     if (cfg[i].favourite < 0) { err = "no favourite position set"; return false; }
     if (cfg[i].somfy) return somfyFavourite(i, source, err);
@@ -1504,18 +1723,17 @@ void updateMotion() {
     const int target = s.pending;
     s.pending = -1;
     String err;
-    if (!moveTo(i, target, s.lastSource, err)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
+    if (!moveTo(i, target, String(s.queuedSource), err, s.left)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
   }
   for (size_t i = 0; i < blindCount; ++i) {
     BlindState& s = st[i];
     if (s.motion == Motion::Stopped) continue;
     if (now - s.lastPublishMs > 1000) s.dirty = true;
-    if (now - s.startMs < s.durMs) continue;
+    if (millis() - s.startMs < s.durMs) continue;  // not `now`: a move that began above started after it
     const int goal = s.target;
     if (s.autoStop) {
       String err;
-      if (blindSend(i, aok::Action::Stop, err)) {
-        blindApply(i, aok::Action::Stop, s.lastSource, -1);
+      if (driveBlind(i, aok::Action::Stop, s.left, s.lastSource, -1, err)) {
         s.position = s.startPos = s.target = goal;
       } else {
         haltMotion(i, "auto_stop_failed");  // keep the time-based estimate
@@ -1528,7 +1746,7 @@ void updateMotion() {
         const int next = s.after;
         s.after = -1;
         String err;
-        if (!moveTo(i, next, s.lastSource, err)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
+        if (!moveTo(i, next, String(s.queuedSource), err, s.left)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
       }
     }
     s.dirty = true;
@@ -1580,6 +1798,7 @@ void setWind(bool on) {
   for (size_t i = 0; i < blindCount; ++i) {
     if (cfg[i].deviceClass != "awning") continue;
     st[i].windLocked = on;
+    if (!on && st[i].queuedSource == "wind") st[i].queuedSource = "wind_over";  // from here on any newer move or Stop replaces it
     st[i].dirty = true;
     if (on) { String err; if (!handleBlindCommand(i, "CLOSE", "wind", err)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str()); }
   }
@@ -1604,10 +1823,13 @@ bool channelCommand(const String& payload, const String& source, String& err) {
   const aok::Action a = cmd == "OPEN" || cmd == "UP" ? aok::Action::Open : cmd == "CLOSE" || cmd == "DOWN" ? aok::Action::Close
                        : cmd == "STOP" ? aok::Action::Stop : aok::Action::Unknown;
   if (a == aok::Action::Unknown) { err = "command must be OPEN, CLOSE or STOP"; return false; }
-  for (size_t i = 0; i < blindCount; ++i)
-    if (inMask(i, mask) && a != aok::Action::Stop && (st[i].locked || st[i].windLocked)) {
-      err = cfg[i].name + " is locked"; return false;
-    }
+  if (a == aok::Action::Stop) cancelQueued(mask);
+  else {
+    String names;
+    mask &= ~heldChannels(mask, a, source, &names);
+    if (names.length()) { err = "left out: " + names; LOGW("Channels %s: %s", chans.c_str(), err.c_str()); }
+    if (!mask) { err = "locked or held: " + names; return false; }
+  }
   if (!sendAction(mask, a, err)) return false;
   applyAction(mask, a, source, -1, -1);
   return true;
@@ -1625,18 +1847,21 @@ bool runScene(const String& key, const String& source, String& err) {
   if (s < 0) { err = String("no scene called ") + k; return false; }
   LOGI("Scene %s (%s)", scenes[s].name.c_str(), source.c_str());
   bool any = false;
+  String notes;
   for (uint8_t n = 0; n < scenes[s].count; ++n) {
     const int i = findBlind(scenes[s].items[n].id);
     if (i < 0) continue;
     String e;
     if (handleBlindCommand(i, String(scenes[s].items[n].position), source, e)) any = true;
     else LOGW("Scene %s, %s: %s", scenes[s].name.c_str(), cfg[i].name.c_str(), e.c_str());
+    if (e.length()) notes += (notes.length() ? "; " : "") + cfg[i].name + ": " + e;
   }
   if (!any) { err = "no blind in the scene could move"; return false; }
+  err = notes;
   return true;
 }
 
-void automationToJson(JsonObject o) {
+void automationToJson(JsonObject o, const Scene* scenes = ::scenes, size_t sceneCount = ::sceneCount, const Schedule* schedules = ::schedules, size_t scheduleCount = ::scheduleCount) {
   if (!isnan(siteLat)) { o["latitude"] = siteLat; o["longitude"] = siteLon; }
   JsonArray sc = o["scenes"].to<JsonArray>();
   for (size_t k = 0; k < sceneCount; ++k) {
@@ -1657,7 +1882,7 @@ void automationToJson(JsonObject o) {
   }
 }
 
-bool automationFromJson(JsonObjectConst o, String& err) {
+bool automationFromJson(JsonObjectConst o, String& err, bool checkOnly = false) {
   Scene nextScenes[kMaxScenes]; size_t ns = 0;
   for (JsonObjectConst x : o["scenes"].as<JsonArrayConst>()) {
     if (ns >= kMaxScenes) { err = "up to 8 scenes"; return false; }
@@ -1688,6 +1913,13 @@ bool automationFromJson(JsonObjectConst o, String& err) {
     s.target = x["target"] | "all"; s.action = x["action"] | "OPEN"; s.action.toUpperCase();
     if (s.when != When::Time && (isnan(o["latitude"] | NAN))) { err = "set your location to use sunrise or sunset"; return false; }
     nextSched[nh++] = s;
+  }
+  if (checkOnly) {
+    JsonDocument saved;
+    automationToJson(saved.to<JsonObject>(), nextScenes, ns, nextSched, nh);
+    saved["latitude"] = o["latitude"]; saved["longitude"] = o["longitude"];
+    if (measureJson(saved) > kMaxSaved) { err = "too much to save: use fewer scenes or schedules"; return false; }
+    return true;
   }
   for (size_t k = 0; k < ns; ++k) scenes[k] = nextScenes[k];
   sceneCount = ns;
@@ -1870,6 +2102,7 @@ void onPayload(uint64_t payload) {
     publishJson(topic("remote/event"), d, false);
     mqtt.publish(topic("diag/last_remote").c_str(), lastEventText.c_str(), true);
   }
+  if (f.action == aok::Action::Stop) cancelQueued(f.mask);
   if (remote.listen) applyAction(f.mask, f.action, "hand_remote", -1, -1);
 }
 
@@ -1934,10 +2167,10 @@ void onSomfy(const uint8_t raw[7]) {
     publishJson(topic("remote/event"), d, false);
     mqtt.publish(topic("diag/last_remote").c_str(), lastEventText.c_str(), true);
   }
-  if (!remote.listen) return;
   for (size_t i = 0; i < blindCount; ++i) {
     if (!cfg[i].somfy || !somfyFollows(i, sf.address)) continue;
-    st[i].pending = -1; st[i].after = -1;
+    if (st[i].queuedSource != "wind") st[i].pending = st[i].after = -1;
+    if (!remote.listen) continue;
     switch (sf.command) {
       case somfy::Command::Up: applyOne(i, cfg[i].invert ? aok::Action::Close : aok::Action::Open, "hand_remote", false, -1); break;
       case somfy::Command::Down: applyOne(i, cfg[i].invert ? aok::Action::Open : aok::Action::Close, "hand_remote", false, -1); break;
@@ -2143,7 +2376,7 @@ void sendError(const String& msg, int code = 400) {
   JsonDocument d; d["ok"] = false; d["error"] = msg; sendJson(d, code);
 }
 
-void sendOk() { JsonDocument d; d["ok"] = true; sendJson(d); }
+void sendOk(const String& note = "") { JsonDocument d; d["ok"] = true; if (note.length()) d["note"] = note; sendJson(d); }
 
 bool bodyJson(JsonDocument& d) {
   if (!web.hasArg("plain") || deserializeJson(d, web.arg("plain"))) { sendError("invalid JSON body"); return false; }
@@ -2151,6 +2384,17 @@ bool bodyJson(JsonDocument& d) {
 }
 
 void buildState(JsonDocument& d, bool lite);
+
+// Anyone on the network can read the state and settings until there's an admin password, so they
+// don't get the remote's codes: with those, any transmitter can move the blinds.
+void hideCodes(JsonDocument& d) {
+  if (adminSet()) return;
+  JsonObject r = d["remote"];
+  for (const char* k : {"prefix", "remote_id", "open", "close", "stop", "prog", "own_id", "own_prefix", "own_codes", "extra", "learn_status"}) r.remove(k);
+  for (JsonObject b : d["blinds"].as<JsonArray>()) for (const char* k : {"somfy_address", "somfy_code", "somfy_remotes"}) b.remove(k);
+  if (!d["frames"].isNull()) d["frames"].to<JsonArray>();
+  d["somfy"].remove("status");
+}
 
 void handleState() {
   if (!authed(true)) return;
@@ -2185,7 +2429,7 @@ void buildState(JsonDocument& d, bool lite) {
   JsonArray bl = d["blinds"].to<JsonArray>();
   for (size_t i = 0; i < blindCount; ++i) {
     JsonObject o = bl.add<JsonObject>();
-    blindToJson(i, o);
+    blindToJson(cfg[i], o);
     int pos; Motion mo; displayState(i, pos, mo);
     o["position"] = pos; o["motion"] = motionName(mo); o["target"] = st[i].target; o["source"] = st[i].lastSource;
     o["group"] = isGroup(i);
@@ -2231,7 +2475,7 @@ void buildState(JsonDocument& d, bool lite) {
   c["active"] = calIndex >= 0;
   if (calIndex >= 0) { c["id"] = cfg[calIndex].id; c["name"] = cfg[calIndex].name; c["direction"] = motionName(calMotion); c["elapsed_ms"] = millis() - calStartMs; }
   JsonObject pr = d["pairing"].to<JsonObject>();
-  pr["channel"] = pairChannel; pr["status"] = pairStatus;
+  pr["channel"] = pairChannel; pr["status"] = pairStatus; pr["confirm"] = pairConfirm;
   JsonObject so = d["somfy"].to<JsonObject>();
   so["status"] = somfyStatus;
   so["learning"] = somfyLearn >= 0 ? cfg[somfyLearn].id : "";
@@ -2244,6 +2488,7 @@ void buildState(JsonDocument& d, bool lite) {
   d["build"] = "wifi";
 #endif
   d["ota"] = aok::otaKey();  // the update manifest key for this board's OTA file
+  hideCodes(d);
 }
 
 // Live updates: push the light state to open pages several times a second while
@@ -2277,11 +2522,14 @@ void handleConfigGet() {
   p["gdo0"] = pins.gdo0; p["gdo2"] = pins.gdo2; p["led"] = pins.led; p["mhz"] = pins.mhz; p["pa_dbm"] = pins.paDbm; p["rx_bw"] = pins.rxBw;
   remoteToJson(d["remote"].to<JsonObject>());
   JsonArray b = d["blinds"].to<JsonArray>();
-  for (size_t i = 0; i < blindCount; ++i) blindToJson(i, b.add<JsonObject>());
+  for (size_t i = 0; i < blindCount; ++i) blindToJson(cfg[i], b.add<JsonObject>());
+  hideCodes(d);
   sendJson(d);
 }
 
 void scheduleReboot(uint32_t ms = 1500) { rebootPending = true; rebootAtMs = millis() + ms; }
+
+bool backupOk(const JsonDocument& d, String& err);
 
 void handleNetworkPost() {
   if (!authed(true)) return;
@@ -2326,6 +2574,14 @@ void handleNetworkPost() {
     sendError("re-sync after: 0 (off) to 100 moves");
     return;
   }
+  JsonDocument same; same["network"] = d;  // what a backup can't hold isn't saved either
+  if (String err; !backupOk(same, err)) { sendError(err); return; }
+  const String mqttHost = d["mqtt_host"] | net.mqttHost, mqttPass = d["mqtt_pass"] | "";
+  const bool newBroker = mqttHost != net.mqttHost;
+  if (newBroker && mqttHost.length() && !mqttPass.length() && net.mqttPass.length() && String(d["mqtt_user"] | net.mqttUser).length()) {
+    sendError("the broker's address changed: enter the MQTT password again");
+    return;
+  }
   bool reboot = false;
   if (d["ssid"].is<const char*>()) { String v = d["ssid"].as<String>(); if (v != net.ssid) { net.ssid = v; reboot = true; } }
   if (d["pass"].is<const char*>() && d["pass"].as<String>().length()) { net.pass = d["pass"].as<String>(); reboot = true; }
@@ -2342,10 +2598,10 @@ void handleNetworkPost() {
     else web.sendHeader("Set-Cookie", String(kSessionCookie) + "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     LOGI(passClear ? "Admin password cleared: the page is back to Wi-Fi setup only" : passSet ? "Admin password set" : "Admin password changed");
   }
-  if (d["mqtt_host"].is<const char*>()) net.mqttHost = d["mqtt_host"].as<String>();
+  if (newBroker) { net.mqttHost = mqttHost; net.mqttPass = ""; }  // the old broker's password never goes to a new one
   if (d["mqtt_port"].is<int>()) net.mqttPort = d["mqtt_port"];
   if (d["mqtt_user"].is<const char*>()) net.mqttUser = d["mqtt_user"].as<String>();
-  if (d["mqtt_pass"].is<const char*>() && d["mqtt_pass"].as<String>().length()) net.mqttPass = d["mqtt_pass"].as<String>();
+  if (mqttPass.length()) net.mqttPass = mqttPass;
   if (d["base_topic"].is<const char*>() && d["base_topic"].as<String>().length()) net.base = slug(d["base_topic"].as<String>());
   if (d["discovery_prefix"].is<const char*>() && d["discovery_prefix"].as<String>().length()) net.discovery = d["discovery_prefix"].as<String>();
   if (d["brand"].is<const char*>()) { String v = d["brand"].as<String>(); v.trim(); if (v.length() && v.length() <= 24) net.brand = v; }
@@ -2364,13 +2620,34 @@ void handleNetworkPost() {
   JsonDocument r; r["ok"] = true; r["rebooting"] = reboot; sendJson(r);
 }
 
+bool pinsFromJson(JsonObjectConst d, Pins& out, String& err) {
+  Pins p = pins;
+  const struct { const char* key; int& value; } numbers[] = {{"sck", p.sck}, {"miso", p.miso}, {"mosi", p.mosi}, {"cs", p.cs},
+    {"gdo0", p.gdo0}, {"gdo2", p.gdo2}, {"led", p.led}, {"pa_dbm", p.paDbm}, {"rx_bw", p.rxBw}};
+  for (const auto& x : numbers) {
+    if (d[x.key].isNull()) continue;
+    if (!d[x.key].is<int>()) { err = String(x.key) + " must be a whole number"; return false; }
+    x.value = d[x.key];
+  }
+  if (!d["mhz"].isNull()) p.mhz = d["mhz"] | 0.0f;
+  if (fabsf(p.mhz - pins.mhz) < 0.001f) p.mhz = pins.mhz;  // rounded in a backup
+  if (!memcmp(&p, &pins, sizeof(p))) { out = p; return true; }  // the bridge is running on it
+  const aok::PinUse use[] = {{"SCK", p.sck, true}, {"MISO", p.miso, false}, {"MOSI", p.mosi, true}, {"CSN", p.cs, true},
+    {"GDO0", p.gdo0, true}, {"GDO2", p.gdo2, false}, {"LED", p.led, true}};
+  err = aok::pinsProblem(use, 7).c_str();
+  if (err.length()) return false;
+  if (!aok::mhzValid(p.mhz)) { err = "the frequency must be one the radio can tune to, such as 433.92"; return false; }
+  if (p.paDbm < -30 || p.paDbm > 12) { err = "the transmit power must be -30 to 12 dBm"; return false; }
+  if (p.rxBw < 0 || p.rxBw > 812) { err = "the receive bandwidth must be 0 (automatic) to 812 kHz"; return false; }
+  out = p;
+  return true;
+}
+
 void handlePinsPost() {
   if (!authed()) return;
   JsonDocument d; if (!bodyJson(d)) return;
-  pins.sck = d["sck"] | pins.sck; pins.miso = d["miso"] | pins.miso; pins.mosi = d["mosi"] | pins.mosi;
-  pins.cs = d["cs"] | pins.cs; pins.gdo0 = d["gdo0"] | pins.gdo0; pins.gdo2 = d["gdo2"] | pins.gdo2;
-  pins.led = d["led"] | pins.led; pins.mhz = d["mhz"] | pins.mhz; pins.paDbm = d["pa_dbm"] | pins.paDbm;
-  pins.rxBw = constrain(static_cast<int>(d["rx_bw"] | pins.rxBw), 0, 812);
+  String err;
+  if (!pinsFromJson(d.as<JsonObjectConst>(), pins, err)) { sendError(err); return; }
   savePins();
   scheduleReboot(1500);
   JsonDocument r; r["ok"] = true; r["rebooting"] = true; sendJson(r);
@@ -2385,7 +2662,11 @@ void handleRemotePost() {
   else if (action == "forget_extra") { remote.extraCount = 0; saveRemote(); LOGI("Extra remotes forgotten"); }
   else if (action == "cancel") { learnMode = false; learnExtra = false; learnStatus = "cancelled"; }
   else if (action == "forget") { for (bool& h : remote.have) h = false; remote.prefix = 0; remote.remoteId = 0; remote.seen = 0; saveRemote(); learnStatus = "idle"; LOGI("Remote forgotten"); }
-  else if (action == "save") { remoteFromJson(d["remote"].as<JsonObjectConst>()); saveRemote(); }
+  else if (action == "save") {
+    JsonDocument same; same["remote"] = d["remote"];
+    if (String err; !backupOk(same, err)) { sendError(err); return; }
+    remoteFromJson(d["remote"].as<JsonObjectConst>()); saveRemote();
+  }
   else { sendError("unknown action"); return; }
   sendOk();
 }
@@ -2395,7 +2676,7 @@ void handleBlindsPost() {
   JsonDocument d; if (!bodyJson(d)) return;
   String err;
   const bool hadSomfy = anySomfy();
-  if (!blindsFromJson(d["blinds"].as<JsonArrayConst>(), err)) { sendError(err); return; }
+  if (!blindsFromJson(d["blinds"].as<JsonArrayConst>(), err, true) || !blindsFromJson(d["blinds"].as<JsonArrayConst>(), err)) { sendError(err); return; }
   saveBlinds();
   requestPositionSave();
   stateRev++;
@@ -2412,27 +2693,24 @@ void handleCommandPost() {
   if (String(d["id"] | "") == "all") {
     String err;
     if (!allBlinds(d["cmd"].as<String>(), "web", err)) { sendError(err); return; }
-    sendOk(); return;
+    sendOk(err); return;
   }
   const int i = findBlind(d["id"] | "");
   if (i < 0) { sendError("unknown blind"); return; }
   String err;
   LOGI("Web page: %s → %s", cfg[i].name.c_str(), d["cmd"].as<String>().c_str());
   if (!handleBlindCommand(i, d["cmd"].as<String>(), "web", err)) { LOGW("%s: %s", cfg[i].name.c_str(), err.c_str()); sendError(err); return; }
-  sendOk();
+  sendOk(err);
 }
 
 void handleTestPost() {  // send a raw action on any channel(s): handy before blinds are set up
   if (!authed()) return;
   JsonDocument d; if (!bodyJson(d)) return;
-  const uint16_t mask = parseChannels(d["channels"] | "");
-  const String a = d["action"] | "";
-  const aok::Action act = a == "open" ? aok::Action::Open : a == "close" ? aok::Action::Close : a == "stop" ? aok::Action::Stop : aok::Action::Unknown;
+  const String channels = d["channels"] | "";
+  if (!parseChannels(channels)) { sendError("choose a channel"); return; }
   String err;
-  if (!mask) { sendError("choose a channel"); return; }
-  if (!sendAction(mask, act, err)) { sendError(err); return; }
-  applyAction(mask, act, "test", -1, -1);
-  sendOk();
+  if (!channelCommand(channels + ":" + (d["action"] | ""), "test", err)) { sendError(err); return; }
+  sendOk(err);
 }
 
 void handleCalibratePost() {
@@ -2444,6 +2722,9 @@ void handleCalibratePost() {
     const int i = findBlind(d["id"] | "");
     if (i < 0) { sendError("unknown blind"); return; }
     calMotion = action == "start_open" ? Motion::Opening : Motion::Closing;
+    if (const char* why = holdReason(i, calMotion, "web")) { sendError(why); return; }
+    String names;
+    if (heldChannels(cfg[i].mask, rfFor(i, calMotion), "web", &names)) { sendError("locked or held: " + names); return; }
     if (!blindSend(i, rfFor(i, calMotion), err)) { sendError(err); return; }
     calIndex = i;
     calStartMs = millis();
@@ -2489,7 +2770,7 @@ bool portOpen(const IPAddress& ip, uint16_t port) {
 void handleMqttDiscover() {
   if (!authed()) return;
   if (anyMoving()) { sendError("blinds are moving: search again when they've stopped", 409); return; }
-  if (WiFi.status() != WL_CONNECTED) { sendError("join your Wi-Fi first, then search for the broker"); return; }
+  if (!netUp()) { sendError("join your Wi-Fi first, then search for the broker"); return; }
   if (!mdnsReady && MDNS.begin(net.hostname.c_str())) { MDNS.addService("http", "tcp", 80); mdnsReady = true; }
   JsonDocument d;
   JsonArray a = d["brokers"].to<JsonArray>();
@@ -2514,11 +2795,12 @@ void handleMqttTest() {
   if (!authed()) return;
   if (anyMoving()) { sendError("blinds are moving: test again when they've stopped", 409); return; }
   JsonDocument d; if (!bodyJson(d)) return;
-  if (WiFi.status() != WL_CONNECTED) { sendError("the bridge isn't on Wi-Fi yet"); return; }
+  if (!netUp()) { sendError("the bridge isn't on your network yet"); return; }
   const String host = d["host"] | net.mqttHost;
   const uint16_t port = d["port"] | net.mqttPort;
   const String user = d["user"] | net.mqttUser;
   String pass = d["pass"] | "";
+  if (!pass.length() && user.length() && host != net.mqttHost && net.mqttPass.length()) { sendError("enter the MQTT password: the saved one is only for the saved broker"); return; }
   if (!pass.length() && user == net.mqttUser) pass = net.mqttPass;
   if (!host.length()) { sendError("enter the broker address"); return; }
   WiFiClient wc;
@@ -2585,10 +2867,75 @@ void handleBackup() {
   p["gdo0"] = pins.gdo0; p["gdo2"] = pins.gdo2; p["led"] = pins.led; p["mhz"] = pins.mhz; p["pa_dbm"] = pins.paDbm; p["rx_bw"] = pins.rxBw;
   remoteToJson(d["remote"].to<JsonObject>());
   JsonArray b = d["blinds"].to<JsonArray>();
-  for (size_t i = 0; i < blindCount; ++i) blindToJson(i, b.add<JsonObject>());
+  for (size_t i = 0; i < blindCount; ++i) blindToJson(cfg[i], b.add<JsonObject>());
   automationToJson(d["automation"].to<JsonObject>());
   web.sendHeader("Content-Disposition", String("attachment; filename=") + net.hostname + "-backup.json");
   sendJson(d);
+}
+
+// Is everything in a backup something this bridge can run with? Checked before any of it is used.
+bool backupOk(const JsonDocument& d, String& err) {
+  String where;
+  const auto number = [&](JsonObjectConst o, const char* key, long low, long high) {
+    const JsonVariantConst v = o[key];
+    if (v.isNull() || (v.is<long>() && v.as<long>() >= low && v.as<long>() <= high)) return true;
+    err = where + key + " must be " + low + " to " + high;
+    return false;
+  };
+  const auto text = [&](JsonObjectConst o, const char* key, size_t longest) {
+    const JsonVariantConst v = o[key];
+    if (v.isNull() || (v.is<const char*>() && strlen(v.as<const char*>()) <= longest)) return true;
+    err = where + key + " must be a text of up to " + longest + " characters";
+    return false;
+  };
+  const auto code = [&](JsonVariantConst v, const char* key, size_t digits) {
+    const char* t = v | (v.isNull() ? "" : "?");
+    if (strlen(t) <= digits && strspn(t, "0123456789abcdefABCDEF") == strlen(t)) return true;
+    err = where + key + " isn't a valid code";
+    return false;
+  };
+  for (const char* k : {"network", "pins", "remote", "automation"}) if (!d[k].isNull() && !d[k].is<JsonObjectConst>()) { err = String(k) + " is damaged"; return false; }
+  if (!d["blinds"].isNull() && !d["blinds"].is<JsonArrayConst>()) { err = "blinds is damaged"; return false; }
+
+  where = "network: ";
+  const JsonObjectConst n = d["network"];
+  for (const char* k : {"hostname", "tz", "tz_name", "base_topic", "discovery_prefix", "mqtt_host", "mqtt_user"}) if (!text(n, k, 255)) return false;
+  if (!text(n, "brand", 24) || !text(n, "extra_hosts", 260) || !number(n, "mqtt_port", 1, 65535) || !number(n, "resync_after", 0, 100)) return false;
+  if (strpbrk(n["discovery_prefix"] | "", "+#")) { err = where + "discovery_prefix can't have + or # in it"; return false; }
+  std::string hosts;
+  if (aok::parseHostList(n["extra_hosts"] | "", hosts) < 0) { err = where + "extra_hosts must be up to 4 names"; return false; }
+
+  Pins p;
+  if (!d["pins"].isNull() && !pinsFromJson(d["pins"].as<JsonObjectConst>(), p, err)) { err = "pins: " + err + ". To keep this board's own wiring, take \"pins\" out of the file"; return false; }
+
+  where = "remote: ";
+  const JsonObjectConst r = d["remote"];
+  for (const char* k : {"prefix", "own_prefix"}) if (!code(r[k], k, 6)) return false;
+  for (const char* k : {"remote_id", "own_id"}) if (!code(r[k], k, 2)) return false;
+  for (const char* k : {"open", "close", "stop", "prog"}) if (!code(r[k], k, 4)) return false;
+  for (JsonVariantConst c : r["own_codes"].as<JsonArrayConst>()) if (!code(c, "own_codes", 4)) return false;
+  if (r["extra"].size() > 3) { err = where + "up to 3 extra remotes"; return false; }
+  for (JsonObjectConst x : r["extra"].as<JsonArrayConst>()) if (!code(x["prefix"], "extra", 6) || !code(x["remote_id"], "extra", 2)) return false;
+  const JsonObjectConst t = r["timings"];
+  if (!number(t, "short", 50, 5000) || !number(t, "long", 50, 5000) || !number(t, "sync_high", 100, 30000) || !number(t, "sync_low", 100, 30000) ||
+      !number(t, "gap", 0, 65535) || !number(t, "repeats", 1, 50)) return false;
+
+  for (JsonObjectConst b : d["blinds"].as<JsonArrayConst>()) {
+    where = String(b["name"] | "a blind") + ": ";
+    if (!text(b, "name", kMaxSaved) || !text(b, "room", kMaxSaved) || !text(b, "device_class", kMaxSaved)) return false;
+    if (!number(b, "open_ms", 1000, 300000) || !number(b, "close_ms", 1000, 300000) || !number(b, "start_ms", 0, 3000) || !number(b, "tilt_ms", 0, 5000) ||
+        !number(b, "favourite", -1, 100) || !number(b, "somfy_code", 0, 65535)) return false;
+    if (b["presets"].size() > 4) { err = where + "up to 4 presets"; return false; }
+    for (JsonObjectConst x : b["presets"].as<JsonArrayConst>()) if (!text(x, "name", kMaxSaved) || !number(x, "position", 0, 100)) return false;
+    if (!code(b["somfy_address"], "somfy_address", 6)) return false;
+    if (b["somfy_remotes"].size() > kSomfyRemotes) { err = where + "up to 3 Somfy remotes"; return false; }
+    for (JsonVariantConst c : b["somfy_remotes"].as<JsonArrayConst>()) if (!code(c, "somfy_remotes", 6)) return false;
+  }
+  where = "automation: ";
+  const JsonObjectConst au = d["automation"];
+  for (JsonObjectConst x : au["scenes"].as<JsonArrayConst>()) if (!text(x, "name", kMaxSaved)) return false;
+  for (JsonObjectConst x : au["schedules"].as<JsonArrayConst>()) if (!text(x, "target", kMaxSaved) || !text(x, "action", kMaxSaved)) return false;
+  return (d["blinds"].isNull() || blindsFromJson(d["blinds"].as<JsonArrayConst>(), err, true)) && (au.isNull() || automationFromJson(au, err, true));
 }
 
 void handleRestore() {
@@ -2596,32 +2943,33 @@ void handleRestore() {
   JsonDocument d; if (!bodyJson(d)) return;
   if (String(d["app"] | "") != "aok-blind-bridge") { sendError("that isn't a blind bridge backup file"); return; }
   String err;
-  if (d["blinds"].is<JsonArrayConst>() && !blindsFromJson(d["blinds"].as<JsonArrayConst>(), err)) { sendError(err); return; }
+  if (!backupOk(d, err)) { sendError("nothing was restored: " + err); return; }
+  if (d["blinds"].is<JsonArrayConst>()) blindsFromJson(d["blinds"].as<JsonArrayConst>(), err);
+  String note;
   JsonObjectConst n = d["network"];
   if (!n.isNull()) {
-    net.hostname = n["hostname"] | net.hostname; net.brand = n["brand"] | net.brand;
+    if (strlen(n["hostname"] | "")) { net.hostname = slug(n["hostname"].as<String>()); net.hostname.replace("_", "-"); }
+    if (strlen(n["brand"] | "")) net.brand = n["brand"].as<String>();
+    if (net.mqttPass.length() && net.mqttHost != (n["mqtt_host"] | net.mqttHost.c_str())) {
+      net.mqttPass = "";  // the old broker's password never goes to a new one
+      note = "The backup has another MQTT broker: enter its password under Settings";
+    }
     net.tz = n["tz"] | net.tz; net.tzName = n["tz_name"] | net.tzName;
     net.mqttHost = n["mqtt_host"] | net.mqttHost; net.mqttPort = n["mqtt_port"] | net.mqttPort;
-    net.mqttUser = n["mqtt_user"] | net.mqttUser; net.base = n["base_topic"] | net.base;
-    net.discovery = n["discovery_prefix"] | net.discovery;
+    net.mqttUser = n["mqtt_user"] | net.mqttUser; if (strlen(n["base_topic"] | "")) net.base = slug(n["base_topic"].as<String>());
+    if (strlen(n["discovery_prefix"] | "")) net.discovery = n["discovery_prefix"].as<String>();
     std::string hosts;
     if (n["extra_hosts"].is<const char*>() && aok::parseHostList(n["extra_hosts"].as<const char*>(), hosts) >= 0) net.extraHosts = hosts.c_str();
     net.resyncEvery = constrain(static_cast<int>(n["resync_after"] | net.resyncEvery), 0, 100);
     net.resyncThrough = n["resync_through"] | net.resyncThrough;
   }
-  JsonObjectConst p = d["pins"];
-  if (!p.isNull()) {
-    pins.sck = p["sck"] | pins.sck; pins.miso = p["miso"] | pins.miso; pins.mosi = p["mosi"] | pins.mosi;
-    pins.cs = p["cs"] | pins.cs; pins.gdo0 = p["gdo0"] | pins.gdo0; pins.gdo2 = p["gdo2"] | pins.gdo2;
-    pins.led = p["led"] | pins.led; pins.mhz = p["mhz"] | pins.mhz; pins.paDbm = p["pa_dbm"] | pins.paDbm;
-    pins.rxBw = p["rx_bw"] | pins.rxBw;
-  }
+  if (!d["pins"].isNull()) pinsFromJson(d["pins"].as<JsonObjectConst>(), pins, err);
   if (!d["remote"].isNull()) remoteFromJson(d["remote"].as<JsonObjectConst>());
-  if (!d["automation"].isNull() && !automationFromJson(d["automation"].as<JsonObjectConst>(), err)) LOGW("Backup schedules skipped: %s", err.c_str());
+  if (!d["automation"].isNull()) automationFromJson(d["automation"].as<JsonObjectConst>(), err);
   saveNet(); savePins(); saveRemote(); saveBlinds(); savePositions(); saveAutomation();
   LOGI("Settings restored from a backup (%u blinds), restarting", static_cast<unsigned>(blindCount));
   scheduleReboot(1500);
-  JsonDocument r; r["ok"] = true; r["rebooting"] = true; sendJson(r);
+  JsonDocument r; r["ok"] = true; r["rebooting"] = true; if (note.length()) r["note"] = note; sendJson(r);
 }
 
 void handleAutomationGet() {
@@ -2640,7 +2988,7 @@ void handleAutomationPost() {
   if (!authed()) return;
   JsonDocument d; if (!bodyJson(d)) return;
   String err;
-  if (!automationFromJson(d.as<JsonObjectConst>(), err)) { sendError(err); return; }
+  if (!automationFromJson(d.as<JsonObjectConst>(), err, true) || !automationFromJson(d.as<JsonObjectConst>(), err)) { sendError(err); return; }
   saveAutomation();
   discoveryPending = true;
   stateRev++;
@@ -2653,7 +3001,7 @@ void handleScenePost() {
   JsonDocument d; if (!bodyJson(d)) return;
   String err;
   if (!runScene(d["id"] | "", "web", err)) { sendError(err); return; }
-  sendOk();
+  sendOk(err);
 }
 
 void handleLockPost() {
@@ -2679,10 +3027,11 @@ void stepPairing() {
     pairAtMs = millis() + 2500;
     return;
   }
-  if (!transmitPayload(aok::makePayload(remote.prefix, remote.ownId, mask, remote.base[0]), err)) { pairStatus = "failed: " + err; pairChannel = 0; return; }
-  remote.ownMask |= mask;
-  saveRemote();
-  pairStatus = String("sent Up from the bridge's ID on channel ") + pairChannel + ": if the motor jogged, it's paired";
+  if (!transmitPayload(aok::makePayload(remote.ownPrefix, remote.ownId, mask, remote.ownBase[0]), err)) { pairStatus = "failed: " + err; pairChannel = 0; return; }
+  // The motor can't tell us it took the ID, so the channel only switches once someone saw it jog.
+  // Until then (and after a restart) the bridge keeps using the hand remote's ID, which still works.
+  pairConfirm = pairChannel;
+  pairStatus = String("sent Up from the bridge's ID on channel ") + pairChannel + ": did the motor jog?";
   LOGI("Pairing: %s", pairStatus.c_str());
   pairChannel = 0;
   stateRev++;
@@ -2693,7 +3042,25 @@ void handlePairPost() {
   JsonDocument d; if (!bodyJson(d)) return;
   const String action = d["action"] | "";
   const int ch = d["channel"] | 0;
+  if (action == "confirm") {
+    if (!pairConfirm) { sendError("no pairing to confirm"); return; }
+    remote.ownMask |= 1u << (pairConfirm - 1);
+    saveRemote(); stateRev++;
+    pairStatus = String("paired: channel ") + pairConfirm + " now uses the bridge's ID";
+    LOGI("Pairing: %s", pairStatus.c_str());
+    pairConfirm = 0;
+    sendOk(); return;
+  }
+  if (action == "cancel") {
+    if (pairChannel || pairConfirm) {
+      pairStatus = String("not paired: channel ") + (pairChannel ? pairChannel : pairConfirm) + " keeps the hand remote's ID";
+      LOGI("Pairing: %s", pairStatus.c_str());
+    }
+    pairChannel = 0; pairConfirm = 0; stateRev++;
+    sendOk(); return;
+  }
   if (action == "forget") {
+    // Only the bridge changes: the motor still knows both IDs, so the hand remote's copy works again.
     if (ch >= 1 && ch <= 16) remote.ownMask &= ~(1u << (ch - 1)); else remote.ownMask = 0;
     saveRemote(); stateRev++; LOGI("Pairing: channel %s back to the hand remote's ID", ch ? String(ch).c_str() : "all");
     sendOk(); return;
@@ -2701,11 +3068,14 @@ void handlePairPost() {
   if (ch < 1 || ch > 16) { sendError("choose a channel 1-16"); return; }
   if (!remoteComplete()) { sendError("learn the remote first"); return; }
   if (anyMoving()) { sendError("wait until the blinds stop", 409); return; }
-  if (!remote.ownId) {
-    remote.ownId = static_cast<uint8_t>((remote.remoteId + 0x5A) & 0xFF);
-    while (remote.ownId == remote.remoteId || remote.ownId == 0 || remoteKnown(remote.prefix, remote.ownId)) remote.ownId++;
+  if (pairChannel) { sendError("a pairing is already running", 409); return; }
+  if (aok::takeNewOwnIdentity(remote.ownMask)) {
+    remote.ownId = aok::pickOwnId(remote.remoteId, [](uint8_t id) { return remoteKnown(remote.prefix, id); });
+    remote.ownPrefix = remote.prefix;
+    for (int a = 0; a < 3; ++a) remote.ownBase[a] = remote.base[a];
     saveRemote();
   }
+  pairConfirm = 0;
   pairChannel = ch;
   pairAtMs = millis();
   if (action == "auto") {
@@ -2824,7 +3194,7 @@ void handleFreqScan() {
 void handleReboot() { if (!authed(true)) return; LOGI("Restart requested from the web page"); sendOk(); scheduleReboot(800); }
 
 void handleLog() {
-  if (!authed(true)) return;
+  if (!authed()) return;  // it names remotes and Somfy codes
   const uint32_t after = web.hasArg("after") ? strtoul(web.arg("after").c_str(), nullptr, 10) : 0;
   const bool text = web.hasArg("format") && web.arg("format") == "text";
   const uint32_t first = logSeq > kLogLines ? logSeq - kLogLines + 1 : 1;
@@ -2854,56 +3224,55 @@ void handleLog() {
 }
 
 bool updateAllowed = false;  // set at the start of an upload once it has passed the checks
-size_t updateSeen = 0;      // bytes of this upload received so far (Update.progress() only moves per 4 KB flash write)
+String updateError;          // why the file was turned down
+aok::ImageCheck updateImage;
 
 void handleUpdateDone() {
   if (!authed()) return;
   const bool ok = updateAllowed && !Update.hasError();
   updateAllowed = false;
-  if (ok) LOGI("Firmware updated, restarting"); else LOGE("Firmware update failed: %s", Update.errorString());
-  web.send(ok ? 200 : 500, "text/plain", ok ? "Update OK, restarting" : "Update failed");
+  if (ok) LOGI("Firmware updated, restarting"); else LOGE("Firmware update failed: %s", updateError.c_str());
+  web.send(ok ? 200 : 500, "text/plain", ok ? String("Update OK, restarting") : updateError);
   if (ok) scheduleReboot(1000);
 }
 
+void failUpdate(const String& why) {
+  updateError = why;
+  updateAllowed = false;
+  Update.abort();
+  rxStart();
+}
+
 void handleUpdateUpload() {
-  HTTPUpload& up = web.upload();
-  if (up.status == UPLOAD_FILE_START) {
-    updateAllowed = web.header("X-Bridge") == "1" && hostAllowed(web.hostHeader()) && sessionValid();
-    if (!updateAllowed) { LOGW("Refused a firmware upload: it needs an admin password and a signed-in browser on the bridge's own page"); return; }
-    LOGI("Firmware upload started: %s", up.filename.c_str());
-    updateSeen = 0;
-    rxStop();
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-      LOGE("Firmware update can't start: %s", Update.errorString());
-      updateAllowed = false;
-      rxStart();
-    }
-    return;
-  }
-  if (!updateAllowed) return;
-  if (up.status == UPLOAD_FILE_WRITE) {
-    // Only the file's first byte is checked: ESP32 app images start with 0xE9. Update.progress() can't be
-    // used for this, as it stays 0 until 4 KB are buffered, so the second 1.4 KB chunk was checked too.
-    if (updateSeen == 0 && up.currentSize && up.buf[0] != 0xE9) {
-      LOGE("That file isn't ESP32 firmware (use the .bin from the release, not the -full or -factory image)");
-      Update.abort();
-      updateAllowed = false;
-      rxStart();
+  const HTTPRaw& up = web.raw();
+  if (up.status == RAW_START) {
+    updateAllowed = false;
+    if (web.guard->refused()) return;
+    if (web.header("X-Bridge") != "1" || !hostAllowed(web.hostHeader()) || !sessionValid()) {
+      LOGW("Refused a firmware upload: it needs an admin password and a signed-in browser on the bridge's own page");
+      web.guard->refuse(401, "sign in on the bridge's own page first");
       return;
     }
-    updateSeen += up.currentSize;
-    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
-      LOGE("Firmware write failed: %s", Update.errorString());
-      Update.abort();
-      updateAllowed = false;
-      rxStart();
-    }
-  } else if (up.status == UPLOAD_FILE_END) {
-    if (!Update.end(true)) { LOGE("Firmware check failed: %s", Update.errorString()); rxStart(); }
-  } else if (up.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
-    updateAllowed = false;
-    rxStart();
+    LOGI("Firmware upload started");
+    web.guard->allowUpload(max(web.clientContentLength(), 0), millis());
+    updateImage = aok::ImageCheck();
+    updateError = "";
+    updateAllowed = true;
+    rxStop();
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) failUpdate(Update.errorString());
+    return;
+  }
+  if (!updateAllowed) return;  // the rest of the file is still read, so the browser gets to see the answer
+  updateMotion();              // blinds still stop on time
+  if (up.status == RAW_WRITE) {
+    updateImage.feed(up.buf, up.currentSize);
+    if (const char* why = updateImage.problem(false)) failUpdate(why);
+    else if (Update.write(const_cast<uint8_t*>(up.buf), up.currentSize) != up.currentSize) failUpdate(Update.errorString());
+  } else if (up.status == RAW_END) {
+    if (const char* why = updateImage.problem(true)) failUpdate(why);
+    else if (!Update.end(true)) failUpdate(Update.errorString());
+  } else {
+    failUpdate("the upload was cut off");
   }
 }
 
@@ -3210,13 +3579,15 @@ void updateLed() {
   bool on;
   if (now - lastRxFlashMs < 120) on = true;
   else if (apMode) on = (now / 150) % 2;                         // fast blink: setup portal
-  else if (WiFi.status() != WL_CONNECTED) on = (now / 600) % 2;   // slow blink: joining Wi-Fi
+  else if (!netUp()) on = (now / 600) % 2;   // slow blink: joining Wi-Fi
   else if (!radioReady) on = (now / 1000) % 4 == 0;               // blip: radio missing
   else on = net.mqttHost.length() && !mqtt.connected() ? (now / 1000) % 2 : true;
   ledSet(on);
 }
 
 }  // namespace
+
+SET_LOOP_TASK_STACK_SIZE(16384);  // restoring a backup uses most of the default 8 KB
 
 void setup() {
   Serial.begin(115200);

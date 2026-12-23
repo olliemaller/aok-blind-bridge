@@ -25,7 +25,7 @@ From 1.9.0 the bridge uses Home Assistant's device discovery: one retained messa
 | *Favourite position* button | Moves to the favourite % (only if one is set) |
 | *Mark as open* / *Mark as closed* buttons | Set the position without moving the blind |
 | Named position buttons | One per named position (up to 4 per blind, set in *Set up blinds*) |
-| *Lock* switch | While on, Home Assistant, scenes and schedules leave the blind alone. The hand remote and Stop still work |
+| *Lock* switch | While on, Home Assistant, scenes and schedules leave the blind alone, also when it's part of a group: the group moves its other blinds. The hand remote and Stop still work |
 | Scenes | One `scene.` entity per scene from *Scenes & schedules* |
 
 The cover's attributes include `channels`, `last_source` (`web`, `home_assistant`, `hand_remote` and so on), the travel times, `position_known` and `partial_moves` (moves that stopped part way since the blind last reached an end stop).
@@ -77,7 +77,7 @@ actions:
 | `<base>/<blind>/lock/set` | to bridge | `ON` or `OFF` |
 | `<base>/<blind>/tilt/set` | to bridge | `0` (closed) to `100` (open). Only for blinds with a *Tilt time*. `TILT:<0-100>` on `<base>/<blind>/set` does the same |
 | `<base>/<blind>/interlock` | to bridge | `ON` while the window or door is open (the blind won't close, and stops if closing), `OFF` when shut. Send it retained |
-| `<base>/wind` | to bridge | `ON`: every *Awning* retracts and stays until `OFF`. Send it retained |
+| `<base>/wind` | to bridge | `ON`: every *Awning* retracts and stays until `OFF`; closing it all the way still works, also when it's locked. Send it retained |
 | `<base>/scene/set` | to bridge | a scene's id or name |
 | `<base>/channels/set` | to bridge | `1,3:OPEN`, `2-5:CLOSE` or `4:STOP`: any channels in one radio frame |
 | `<base>/<blind>/lock` | from bridge | `ON` or `OFF` |
