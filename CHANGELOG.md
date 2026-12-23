@@ -14,6 +14,10 @@
 - Restoring a backup used most of the main task's memory (stack). It now has 16 KB instead of 8.
 - **MQTT works on an Ethernet cable alone.** The WT32-ETH01 build only connected to the broker, searched for it and tested it while Wi-Fi was connected too.
 - Blinds or schedules too large to store are refused with a message. Before, they seemed to save and were gone after the next restart.
+- **Pairing to the bridge's own ID survives a new hand remote.** The own ID borrowed the hand remote's prefix and button codes every time it sent, so learning a different remote (after losing the old one, the case pairing is for) changed what the bridge sent, and motors paired to the own ID stopped answering. The bridge now keeps its own copy of the prefix and codes, taken when the first motor is paired, and saves it with the remote and in backups. Settings from 1.6.0 to 1.10.3 are carried over as they are.
+- **A channel only switches to the bridge's ID once you say the motor jogged.** Before, the channel switched as soon as the bridge sent the final Up, whether the motor took it or not; a motor that missed the pairing then ignored the bridge until *Use the hand remote's ID again*. The page now asks *It jogged* or *It didn't*. Until you answer, and after a restart, the channel keeps the hand remote's ID, which the motor still knows.
+- Nothing else is sent on a channel while it's being paired (a command from Home Assistant between P, P and Up would spoil the pairing), and a second pairing can't start while one runs.
+- Blinds whose channels are all on the bridge's own ID send and stay *online* in Home Assistant while the hand remote is forgotten or half learned.
 
 ### Security
 - **A web request can't use up the memory or hold up the bridge.** Requests are limited to 24 KB and 5 s, before the password check as well, and blinds still stop on time while one is coming in. After refusing one, the bridge reads on for up to a second, so the browser gets to see why. Before, anyone on the network could restart or block the bridge without a password.
@@ -25,22 +29,10 @@
 
 ### Changed
 - `POST /update` takes the firmware file as the request body (`curl --data-binary @file -H 'Content-Type: application/octet-stream'`), not as a form. After updating, reload a page that was already open.
+- **Pairing to the bridge's own ID is no longer experimental.** The ESPHome `aok_rf.pair` stays experimental.
 
 ### Added
 - `test/run_bridge.sh` runs the whole firmware on a computer, with the framework's own web server and a fake radio, in CI for the ESP32 and WT32-ETH01 builds.
-
-## [1.11.0] - 2026-12-14
-
-### Fixed
-- **Pairing to the bridge's own ID survives a new hand remote.** The own ID borrowed the hand remote's prefix and button codes every time it sent, so learning a different remote (after losing the old one, the case pairing is for) changed what the bridge sent, and motors paired to the own ID stopped answering. The bridge now keeps its own copy of the prefix and codes, taken when the first motor is paired, and saves it with the remote and in backups. Settings from 1.6.0 to 1.10.3 are carried over as they are.
-- **A channel only switches to the bridge's ID once you say the motor jogged.** Before, the channel switched as soon as the bridge sent the final Up, whether the motor took it or not; a motor that missed the pairing then ignored the bridge until *Use the hand remote's ID again*. The page now asks *It jogged* or *It didn't*. Until you answer, and after a restart, the channel keeps the hand remote's ID, which the motor still knows.
-- Nothing else is sent on a channel while it's being paired (a command from Home Assistant between P, P and Up would spoil the pairing), and a second pairing can't start while one runs.
-- Blinds whose channels are all on the bridge's own ID send and stay *online* in Home Assistant while the hand remote is forgotten or half learned.
-
-### Changed
-- **Pairing to the bridge's own ID is no longer experimental.** Tested on Motolux motors with an AC127-06L remote: pairing, sending from the own ID, keeping it across a restart and after learning the remote again, and going back to the hand remote's ID. The ESPHome `aok_rf.pair` stays experimental.
-
-### Added
 - `POST /api/pair` takes `confirm` and `cancel`. The state's `pairing.confirm` is the channel waiting for an answer (0 for none).
 - Host test for picking the own ID (`test/test_logic.cpp`, `include/aok_pairing.h`).
 
