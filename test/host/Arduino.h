@@ -6,6 +6,7 @@
 #define HAL_ESP32_HAL_H_
 #define __ARDUHAL_LOG_H__
 #define PGMSPACE_INCLUDE
+#define SET_LOOP_TASK_STACK_SIZE(size) static_assert(size > 8192, "")
 #include <algorithm>
 #include <cctype>
 #include <climits>

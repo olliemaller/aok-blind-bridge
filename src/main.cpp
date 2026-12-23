@@ -1025,19 +1025,29 @@ void applyOne(size_t j, aok::Action action, const String& source, bool commander
     beginMotion(j, m, m == Motion::Opening ? 100 : 0, false, source);
 }
 
+// Takes these channels out of the press the repeater still has to send; the others still get it, from the same remote.
+void trimRepeat(uint16_t mask) {
+  const aok::Frame f = aok::splitPayload(repeatPayload);
+  if (!repeatPayload || !(f.mask & mask)) return;
+  const uint16_t rest = f.mask & ~mask;
+  repeatPayload = rest ? aok::makePayload(f.prefix, f.remoteId, rest, aok::deriveBase(f.remoteId, f.mask, f.command)) : 0;
+}
+
 // A new move on these channels replaces what was waiting there, except an awning's way in for wind.
 // A group run or waiting group move they were part of goes on without them.
-void replaceQueued(uint16_t mask, const String& source) {
+// `own`: channels the group's Stop just left out, so a press waiting for them still goes out.
+void replaceQueued(uint16_t mask, const String& source, uint16_t own = 0) {
   for (size_t j = 0; j < blindCount; ++j) {
     BlindState& s = st[j];
     if (inMask(j, mask)) { if (s.queuedSource != "wind") s.pending = s.after = -1; }
     else if (isGroup(j) && (s.motion != Motion::Stopped || s.pending >= 0)) s.left |= mask & cfg[j].mask;
   }
-  if (source != "hand_remote" && (aok::splitPayload(repeatPayload).mask & mask)) repeatPayload = 0;
+  if (source != "hand_remote") trimRepeat(mask & ~own);
 }
 
 void applyAction(uint16_t mask, aok::Action action, const String& source, int commander, int commanderTarget) {
   if (action != aok::Action::Stop) replaceQueued(mask, source);
+  else if (aok::splitPayload(repeatPayload).action != aok::Action::Stop) trimRepeat(mask);  // an older Up or Down would undo this Stop
   for (size_t j = 0; j < blindCount; ++j) {
     if (!inMask(j, mask)) continue;
     applyOne(j, action, source, static_cast<int>(j) == commander, commanderTarget);
@@ -1110,8 +1120,7 @@ bool windowBlocks(size_t i, int target, const String& source, String& err) {
 // come in for wind still does, unless the Stop is for that awning itself (stopBlind).
 void cancelQueued(uint16_t mask) {
   for (size_t i = 0; i < blindCount; ++i) if ((cfg[i].mask & mask) && st[i].queuedSource != "wind") st[i].pending = st[i].after = -1;
-  const aok::Frame f = aok::splitPayload(repeatPayload);
-  if (repeatPayload && f.action != aok::Action::Stop && (f.mask & mask)) repeatPayload = 0;
+  if (aok::splitPayload(repeatPayload).action != aok::Action::Stop) trimRepeat(mask);
 }
 
 // The channels among `mask` whose blind is moving; `in`: only awnings on their way in for wind.
@@ -1166,7 +1175,7 @@ bool moveTo(size_t i, int target, const String& source, String& err, uint16_t sk
       // Everything on this run stops, held since or not; what went its own way, or is coming in for wind, doesn't.
       const uint16_t own = st[i].left | movingChannels(cfg[i].mask, true);
       if (!stopBlind(i, source, err, own)) return false;
-      replaceQueued(cfg[i].mask, source);
+      replaceQueued(cfg[i].mask, source, own);
       st[i].pending = target;
       st[i].pendingAtMs = millis() + kReversePauseMs;
       st[i].queuedSource = source;
@@ -1581,7 +1590,8 @@ void onMqtt(char* t, byte* payload, unsigned int len) {
         st[i].dirty = true;
         LOGI("%s: window %s", cfg[i].name.c_str(), open ? "open, closing blocked" : "shut");
         String err;
-        if (open && st[i].motion == Motion::Closing) stopBlind(i, "interlock", err);
+        // an awning coming in for wind keeps going, also when it's part of this group
+        if (open && st[i].motion == Motion::Closing && !st[i].windLocked) stopBlind(i, "interlock", err, movingChannels(cfg[i].mask, true));
       }
       return;
     }
@@ -1788,6 +1798,7 @@ void setWind(bool on) {
   for (size_t i = 0; i < blindCount; ++i) {
     if (cfg[i].deviceClass != "awning") continue;
     st[i].windLocked = on;
+    if (!on && st[i].queuedSource == "wind") st[i].queuedSource = "wind_over";  // from here on any newer move or Stop replaces it
     st[i].dirty = true;
     if (on) { String err; if (!handleBlindCommand(i, "CLOSE", "wind", err)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str()); }
   }
@@ -3575,6 +3586,8 @@ void updateLed() {
 }
 
 }  // namespace
+
+SET_LOOP_TASK_STACK_SIZE(16384);  // restoring a backup uses most of the default 8 KB
 
 void setup() {
   Serial.begin(115200);

@@ -373,6 +373,40 @@ static void testOverlaps() {
   fresh(); remote.repeat = true; hand(1, 0); String e; run(100); channelCommand("1:CLOSE", "web", e); run(20000); CHECK(!sent.empty() && sent.back().action == aok::Action::Close);
 }
 
+static void testRepeater() {
+  const auto hand = [](uint16_t mask, int button) { onPayload(aok::makePayload(remote.prefix, remote.remoteId, mask, remote.base[button])); };
+  const auto stops = [](uint16_t mask) { int n = 0; for (const Sent& s : sent) n += s.action == aok::Action::Stop && s.mask == mask; return n; };
+  const auto start = [] { fresh(); remote.repeat = true; };
+  // Stop on the hand remote still goes on to the blinds a newer move leaves out, and never to the one it moves
+  start(); cfg[C].deviceClass = "awning"; st[C].position = st[C].startPos = 0; command(A, "CLOSE"); command(B, "CLOSE"); command(C, "OPEN"); run(1000); setWind(true); run(300); CHECK(st[C].pending == 0); sent.clear();
+  hand(0b111, 2); run(20000); CHECK(stops(0b011) == 1 && stops(0b111) == 0 && estimate(C) == 0);
+  start(); command(Group, "CLOSE"); run(2000); sent.clear(); hand(0b111, 2); run(100); command(A, "OPEN"); run(20000); CHECK(stops(0b110) == 1 && stops(0b111) == 0 && moves(1) == 1);
+  start(); command(Group, "CLOSE"); run(2000); sent.clear(); hand(0b111, 2); run(100); command(Group, "OPEN"); run(20000); CHECK(stops(0b111) == 0 && moves(0b111) == 1);
+  // a blind on its own move, stopped by hand, while the group it's in turns round
+  start(); command(Group, "CLOSE"); run(1000); command(A, "50"); run(1000); sent.clear(); hand(1, 2); run(50); command(Group, "OPEN"); run(20000); CHECK(stops(1) == 1 && estimate(A) == 100);
+  // Up and Down too, also from another remote, and when the newer command is a Stop
+  start(); remote.extraCount = 1; remote.extraPrefix[0] = 0x0A0B0C; remote.extraId[0] = 0x21; sent.clear();
+  onPayload(aok::makePayload(0x0A0B0C, 0x21, 0b111, 0xBC44)); const uint64_t rest = aok::makePayload(0x0A0B0C, 0x21, 0b110, 0xBC44); run(100); command(A, "OPEN"); CHECK(repeatPayload == rest); run(20000); CHECK(moves(0b110) == 1);
+  // a blind the bridge itself stops, here because it's locked, doesn't get the older press after that
+  start(); setLock(B, true, false); hand(0b111, 1); command(Group, "80"); run(20000); CHECK(stops(0b010) == 1 && moves(0b010) == 0);
+  start(); hand(0b111, 1); run(100); sent.clear(); command(A, "STOP"); run(20000); CHECK(moves(0b110) == 1 && moves(1) == 0);
+}
+
+static void testWindow() {
+  const auto window = [](const char* id) { String t = blindTopic(findBlind(id), "interlock"); uint8_t on[] = "ON"; onMqtt(const_cast<char*>(t.c_str()), on, 2); };
+  for (const char* id : {"c", "group"}) {  // its own window, and one set on the group it's in
+    fresh(); cfg[C].deviceClass = "awning"; command(Group, "CLOSE"); run(500); setWind(true); run(1000); window(id); run(20000);
+    CHECK(estimate(C) == 0); int stops = 0; for (const Sent& s : sent) stops += s.action == aok::Action::Stop && (s.mask & 0b100); CHECK(!stops);
+  }
+  fresh(); command(A, "CLOSE"); run(1000); window("a"); run(20000); CHECK(estimate(A) > 70);
+  // the wind drops while the awning waits to come in: a newer move or Stop wins, and without one it still comes in
+  for (int how = 0; how < 3; ++how) {
+    fresh(); cfg[C].deviceClass = "awning"; st[C].position = st[C].startPos = 0; command(C, "OPEN"); run(3000); setWind(true); run(100); setWind(false);
+    if (how == 0) all("OPEN"); else if (how == 1) all("STOP");
+    run(20000); CHECK(how == 0 ? estimate(C) == 100 : how == 1 ? near(estimate(C), 30) : estimate(C) == 0);
+  }
+}
+
 static void testOwnBackup() {
   const auto again = [] { const std::string b = http("GET", "/api/backup").body; const Reply r = http("POST", "/api/restore", b); if (r.code != 200) std::printf("  %s\n", r.body.c_str()); return r.code == 200; };
   std::string cjk; for (int k = 0; k < 40; ++k) cjk += "\xE5\xAF\x9D";
@@ -411,6 +445,8 @@ int main() {
   testMqtt();
   testRestore();
   testOverlaps();
+  testRepeater();
+  testWindow();
   testOwnBackup();
   testUnread();
   if (failures) { std::printf("%d failed\n", failures); return 1; }
