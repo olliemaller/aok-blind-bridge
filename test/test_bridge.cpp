@@ -1,6 +1,15 @@
 // Runs the whole of src/main.cpp on a computer: real web requests go through the framework's own
 // WebServer, and what the radio sends is read back from the pin. Needs the libraries PlatformIO
 // has installed, so run it after a build: test/run_bridge.sh
+#ifdef USE_ETH  // the WT32-ETH01's wiring, as in platformio.ini
+#define DEFAULT_PIN_SCK 14
+#define DEFAULT_PIN_MISO 35
+#define DEFAULT_PIN_MOSI 15
+#define DEFAULT_PIN_CS 4
+#define DEFAULT_PIN_GDO0 32
+#define DEFAULT_PIN_GDO2 33
+#define DEFAULT_PIN_LED -1
+#endif
 #include "../src/main.cpp"
 
 #include "WebSocketsServer.h"
@@ -225,6 +234,93 @@ static void testUpdate() {
   fresh(); command(A, "50"); sent.clear(); { auto s = request(head("POST", "/update", good.size(), "application/octet-stream") + good, 30); CHECK(answer(s).code == 200); } CHECK(!sent.empty() && sent[0].action == aok::Action::Stop && near(st[A].position, 50));
 }
 
+static void testCodes() {
+  const auto codes = [] {
+    const std::string all = http("GET", "/api/state").body + http("GET", "/api/config").body + http("GET", "/api/log").body + http("GET", "/api/log?format=text").body;
+    int n = 0;
+    for (const char* c : {"A1B2C3", "F42A", "BCF2", "DC12", "123ABC", "0D0E0F", "somfy_code", "own_codes\":[\"", "payload"}) n += all.find(c) != std::string::npos;
+    return n;
+  };
+  const auto setUp = [](bool password) {
+    fresh(password);
+    cfg[D].somfy = true; cfg[D].mask = 0; cfg[D].somfyAddr = 0x123ABC; cfg[D].somfyRemote[0] = 0x0D0E0F; cfg[D].somfyRemoteCount = 1;
+    remote.ownId = 0x99; remote.ownPrefix = 0xA1B2C3; remote.haveProg = true; remote.progBase = 0xAC01;
+    onPayload(aok::makePayload(remote.prefix, remote.remoteId, 1, remote.base[0]));
+    command(D, "CLOSE");
+  };
+  setUp(false); CHECK(codes() == 0);
+  CHECK(has(http("GET", "/api/state"), "\"complete\":true") && has(http("GET", "/api/state"), "\"frames\":[]"));
+  CHECK(http("GET", "/api/backup").code == 403);
+  WebSocketsServer::clients = 1; WebSocketsServer::last.clear(); run(6000); WebSocketsServer::clients = 0;
+  CHECK(!WebSocketsServer::last.empty() && WebSocketsServer::last.find("A1B2C3") == std::string::npos && WebSocketsServer::last.find("123ABC") == std::string::npos);
+  setUp(true); CHECK(codes() >= 8);
+  cookie = "x"; CHECK(http("GET", "/api/state").code == 401);
+}
+
+static void testMqtt() {
+  const auto broker = [] { fresh(); net.mqttHost = "broker.example"; net.mqttUser = "sam"; net.mqttPass = "old-pass"; run(10); };
+  // the old password never goes to a new address, whichever way the address changes
+  broker(); CHECK(PubSubClient::lastPass == "old-pass");
+  Reply r = http("POST", "/api/network", R"({"mqtt_host":"192.0.2.66"})");
+  CHECK(r.code == 400 && has(r, "enter the MQTT password again") && net.mqttHost == "broker.example" && net.mqttPass == "old-pass");
+  CHECK(http("POST", "/api/network", R"({"mqtt_host":"192.0.2.66","mqtt_user":""})").code == 200 && !net.mqttPass.length());
+  CHECK(http("POST", "/api/network", R"({"mqtt_user":"sam"})").code == 200); run(100); CHECK(PubSubClient::lastHost == "192.0.2.66" && PubSubClient::lastPass.empty());
+  broker(); CHECK(http("POST", "/api/network", R"({"mqtt_host":"192.0.2.66","mqtt_pass":"new-pass"})").code == 200); run(100); CHECK(PubSubClient::lastPass == "new-pass");
+  broker(); CHECK(http("POST", "/api/network", R"({"mqtt_host":"broker.example","mqtt_port":1884})").code == 200 && net.mqttPass == "old-pass");
+  broker(); PubSubClient::tries = 0; CHECK(http("POST", "/api/mqtt/test", R"({"host":"192.0.2.66","user":"sam"})").code == 400 && !PubSubClient::tries);
+  CHECK(http("POST", "/api/mqtt/test", R"({"host":"broker.example","user":"sam"})").code == 200 && PubSubClient::lastPass == "old-pass");
+  broker(); r = http("POST", "/api/restore", R"({"app":"aok-blind-bridge","network":{"mqtt_host":"192.0.2.66","mqtt_user":"sam"}})");
+  CHECK(r.code == 200 && has(r, "enter its password") && !net.mqttPass.length());
+#ifdef USE_ETH
+  // on the cable alone, with the Wi-Fi down
+  broker(); mqtt.up = false; lastMqttTryMs = 0; PubSubClient::tries = 0; WiFi.st = WL_DISCONNECTED; ethUp = true; run(100); CHECK(PubSubClient::tries == 1 && mqtt.connected());
+  CHECK(http("POST", "/api/mqtt/test", "{}").code == 200);
+  mqtt.up = false; lastMqttTryMs = 0; ethUp = false; PubSubClient::tries = 0; run(100); CHECK(!PubSubClient::tries);
+#endif
+}
+
+static void testRestore() {
+  fresh();
+  cfg[A].room = "Room"; cfg[A].presetPos[0] = 40; cfg[A].presetName[0] = "Half"; cfg[D].somfy = true; cfg[D].mask = 0; cfg[D].somfyAddr = 0x123ABC;
+  const std::string good = http("GET", "/api/backup").body;
+  const auto swap = [&](const char* from, const char* to) { std::string s = good; const size_t k = s.find(from); CHECK(k != std::string::npos); return s.replace(k, strlen(from), to); };
+  fresh(); CHECK(http("POST", "/api/restore", good).code == 200 && rebootPending && blindCount == 5 && cfg[A].room == "Room" && cfg[D].somfyAddr == 0x123ABC);
+  CHECK(http("GET", "/api/backup").body.substr(80) == good.substr(80));  // round trip (the start has the time)
+  const auto refused = [&](const std::string& file, const char* why) {
+    fresh(); Preferences::kv.clear(); const auto before = Preferences::kv;
+    const Reply r = http("POST", "/api/restore", file);
+    if (r.code != 400 || !has(r, why)) { std::printf("FAIL: wanted \"%s\", got %d %s\n", why, r.code, r.body.c_str()); ++failures; }
+    CHECK(!rebootPending && Preferences::kv == before && blindCount == 5 && cfg[A].name == "A" && !cfg[D].somfy);
+  };
+  const std::string gdo0 = "\"gdo0\":" + std::to_string(pins.gdo0);
+  refused("{}", "isn't a blind bridge backup");
+  refused(swap(gdo0.c_str(), "\"gdo0\":7"), "GPIO 7 can't be used");
+  refused(swap(gdo0.c_str(), "\"gdo0\":34"), "input only");
+  refused(swap(gdo0.c_str(), ("\"gdo0\":" + std::to_string(pins.sck)).c_str()), "are both on GPIO");
+  refused(swap(gdo0.c_str(), "\"gdo0\":\"x\""), "whole number");
+#ifdef USE_ETH
+  refused(swap(gdo0.c_str(), "\"gdo0\":23"), "GPIO 23 can't be used");
+#endif
+  refused(swap("\"mhz\":433.92", "\"mhz\":50"), "frequency");
+  refused(swap("\"rx_bw\":0", "\"rx_bw\":9000"), "bandwidth");
+  refused(swap("\"mqtt_port\":1883", "\"mqtt_port\":70000"), "mqtt_port");
+  refused(swap("\"hostname\":\"aok-blinds\"", ("\"hostname\":\"" + std::string(200, 'a') + "\"").c_str()), "hostname");
+  refused(swap("\"open\":\"F42A\"", "\"open\":\"nope\""), "open isn't a valid code");
+  refused(swap("\"repeats\":8", "\"repeats\":0"), "repeats");
+  refused(swap("\"gap\":9790", "\"gap\":99999"), "gap");
+  refused(swap("\"open_ms\":10000", "\"open_ms\":5"), "open_ms");
+  refused(swap("\"channels\":\"2\"", "\"channels\":\"77\""), "at least one channel");
+  refused(swap("\"somfy_address\":\"123ABC\"", "\"somfy_address\":\"123XYZ\""), "somfy_address");
+  refused(swap("\"schedules\":[]", R"("schedules":[{"when":"time","minutes":5000}])"), "00:00-23:59");
+  refused(swap("\"blinds\":[", "\"blinds\":5,\"x\":["), "blinds is damaged");
+  { std::string many = R"({"app":"aok-blind-bridge","blinds":[)"; for (int k = 0; k < 17; ++k) many += std::string(k ? "," : "") + R"({"name":"A","channels":"1"})"; refused(many + "]}", "maximum 16 blinds"); }
+  // more than the flash store takes in one go: said, instead of lost at the next restart
+  { std::string big = R"({"blinds":[)"; for (int k = 0; k < 16; ++k) big += std::string(k ? "," : "") + "{\"name\":\"" + std::string(60, 'a') + "\",\"channels\":\"1\",\"room\":\"" + std::string(60, 'b') + "\"}";
+    fresh(); CHECK(has(http("POST", "/api/blinds", big + "]}"), "too much to save") && blindCount == 5); }
+  // the wiring form uses the same check
+  fresh(); CHECK(http("POST", "/api/pins", R"({"gdo0":6})").code == 400 && !rebootPending); CHECK(http("POST", "/api/pins", R"({"mhz":433.9,"led":-1})").code == 200 && rebootPending);
+}
+
 int main() {
   listen();
   setup();
@@ -232,6 +328,9 @@ int main() {
   testGroups();
   testRequests();
   testUpdate();
+  testCodes();
+  testMqtt();
+  testRestore();
   if (failures) { std::printf("%d failed\n", failures); return 1; }
   std::printf("bridge ok\n");
   return 0;

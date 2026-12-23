@@ -8,7 +8,7 @@
 #define ETH_CLK_MODE ETH_CLOCK_GPIO0_IN
 enum { ETH_PHY_LAN8720, ETH_CLOCK_GPIO0_IN };
 struct FakeEth {
-  IPAddress localIP() { return IPAddress(192, 0, 2, 11); }
+  IPAddress localIP() { return IPAddress(192, 0, 2, 10); }
   void setHostname(const char*) {}
   void begin(int, int, int, int, int, int) {}
 };

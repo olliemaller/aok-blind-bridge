@@ -8,6 +8,7 @@
 #include "aok_request.h"
 #include "aok_hosts.h"
 #include "aok_pairing.h"
+#include "aok_pins.h"
 #include "aok_variant.h"
 
 #include <fstream>
@@ -124,7 +125,25 @@ int main() {
   aok::RequestGuard up(0);
   up.allowUpload(3, 0);
   CHECK(up.take('a', 9000) && up.take('b', 18000) && up.take('c', 18001) && !up.take('d', 18002) && !up.refused());
+  // pins: each build's own wiring (platformio.ini) passes; flash, input-only, missing and double-used ones don't
+  const auto wiring = [](int sck, int miso, int mosi, int cs, int gdo0, int gdo2, int led) {
+    const aok::PinUse p[] = {{"SCK", sck, true}, {"MISO", miso, false}, {"MOSI", mosi, true}, {"CSN", cs, true}, {"GDO0", gdo0, true}, {"GDO2", gdo2, false}, {"LED", led, true}};
+    return aok::pinsProblem(p, 7);
+  };
+#if defined(USE_ETH)
+  CHECK(wiring(14, 35, 15, 4, 32, 33, -1).empty());
+  CHECK(!wiring(14, 35, 15, 4, 23, 33, -1).empty());  // the Ethernet chip's
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+  CHECK(wiring(12, 13, 11, 10, 14, 9, -1).empty());
+  CHECK(!wiring(12, 13, 11, 10, 30, 9, -1).empty());
+  CHECK(!wiring(18, 19, 23, 5, 12, 27, 2).empty());  // a backup from the other board
+#else
+  CHECK(wiring(18, 19, 23, 5, 12, 27, 2).empty());
+  CHECK(!wiring(18, 19, 23, 5, 34, 27, 2).empty() && wiring(18, 19, 23, 5, 12, 34, 2).empty());
+#endif
+  CHECK(!wiring(-1, 13, 11, 10, 14, 9, -1).empty() && !wiring(12, 12, 15, 4, 14, 33, -1).empty() && !wiring(1000, 13, 15, 4, 14, 33, -1).empty());
+  CHECK(aok::mhzValid(433.92f) && aok::mhzValid(868.3f) && !aok::mhzValid(0) && !aok::mhzValid(500));
   if (failures) return 1;
-  std::printf("drift, host names, OTA variants, own ID, holds, images and requests ok\n");
+  std::printf("drift, host names, OTA variants, own ID, holds, images, requests and pins ok\n");
   return 0;
 }

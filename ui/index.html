@@ -644,6 +644,7 @@ async function api(url,body){
     const j=await r.json().catch(()=>({}));
     if(r.status==401&&j.login){showLogin();return null}
     if(!r.ok||j.ok===false){toast(cap(j.error||('Error '+r.status)),true);return null}
+    if(j.note)toast(cap(j.note));
     refresh(true);return j;
   }catch(e){toast('The bridge is not responding',true);return null}
 }
@@ -1126,7 +1127,7 @@ function drawAuto(){
   const blinds=S.blinds;
   $('sceneList').innerHTML=A.scenes.length?A.scenes.map((sc,i)=>`<div class="card ed open" style="box-shadow:none;border:1px solid var(--line)"><div class="edb" style="display:block">
     <div class="row1"><input type="text" value="${esc(sc.name)}" placeholder="Scene name, e.g. Movie" oninput="A.scenes[${i}].name=this.value;autoDirty()">
-      <button class="btn sm" onclick="runScene('${esc(sc.id||'')}')" ${sc.id?'':'disabled title="Save first"'}>Run</button>
+      <button class="btn sm" onclick="runScene(A.scenes[${i}].id)" ${sc.id?'':'disabled title="Save first"'}>Run</button>
       <button class="btn ghost dng sm" onclick="A.scenes.splice(${i},1);autoDirty();drawAuto()">${icon('x')}</button></div>
     <div class="grid3" style="margin-top:10px">${blinds.map(b=>{const it=sc.blinds.find(x=>x.id==b.id);return `<label class="field"><span><input type="checkbox" ${it?'checked':''} onchange="sceneBlind(${i},'${b.id}',this.checked)"> ${esc(b.name)}</span><input type="number" min="0" max="100" value="${it?it.position:''}" placeholder="%" ${it?'':'disabled'} oninput="sceneBlind(${i},'${b.id}',true,this.value)"></label>`}).join('')}</div>
   </div></div>`).join(''):'<p class="faint small">No scenes yet.</p>';
@@ -1141,7 +1142,7 @@ function drawAuto(){
         :`<label class="field"><span>Minutes after (− before)</span><input type="number" min="-240" max="240" value="${s.minutes}" oninput="A.schedules[${i}].minutes=parseInt(this.value)||0;autoDirty()"></label>`}
       <label class="field"><span>Blinds</span><select onchange="A.schedules[${i}].target=this.value;autoDirty();drawAuto()">${targets.map(([v,l])=>`<option value="${esc(v)}" ${v==s.target?'selected':''}>${esc(l)}</option>`).join('')}</select></label>
       ${s.target.startsWith('scene:')?'':`<label class="field"><span>Do</span><select onchange="A.schedules[${i}].action=this.value=='POS'?'50':this.value;autoDirty();drawAuto()">${[['OPEN','Open'],['CLOSE','Close'],['STOP','Stop'],['POS','Go to a position']].map(([v,l])=>`<option value="${v}" ${(v=='POS'?pos:v==s.action)?'selected':''}>${l}</option>`).join('')}</select></label>
-      ${pos?`<label class="field"><span>Position (%)</span><input type="number" min="0" max="100" value="${s.action}" oninput="A.schedules[${i}].action=String(Math.max(0,Math.min(100,parseInt(this.value)||0)));autoDirty()"></label>`:''}`}
+      ${pos?`<label class="field"><span>Position (%)</span><input type="number" min="0" max="100" value="${esc(s.action)}" oninput="A.schedules[${i}].action=String(Math.max(0,Math.min(100,parseInt(this.value)||0)));autoDirty()"></label>`:''}`}
     </div></div>`}).join(''):'<p class="faint small">No schedules yet.</p>';
 }
 function sceneBlind(i,id,on,v){const sc=A.scenes[i];const it=sc.blinds.find(x=>x.id==id);
@@ -1313,7 +1314,7 @@ async function restore(file){
   try{data=JSON.parse(await file.text())}catch(e){return toast('That file isn\'t a backup',true)}
   if(data.app!=='aok-blind-bridge')return toast('That file isn\'t a blind bridge backup',true);
   if(!confirm(`Restore ${data.blinds?data.blinds.length:0} blinds and the remote from this backup? Current blinds and settings are replaced, then the bridge restarts.`))return;
-  const j=await api('/api/restore',data);if(j)toast('Restored. Restarting…');
+  const j=await api('/api/restore',data);if(j)toast('Restored. Restarting… '+(j.note||''));
 }
 const ver=v=>String(v).replace(/^v/,'').split('.').map(n=>parseInt(n)||0);
 const newer=(a,b)=>{const x=ver(a),y=ver(b);for(let i=0;i<3;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)>(y[i]||0)}return false};
@@ -1348,7 +1349,7 @@ async function findBroker(auto){
     const r=await fetch('/api/mqtt/discover',{cache:'no-store'});const j=await r.json();
     if(!r.ok||j.ok===false){if(!auto)toast(cap(j.error||'Search failed'),true)}
     else if(!j.brokers.length){if(!auto)list.innerHTML=banner('warn','info','No broker found on this network. Enter its address by hand. On Home Assistant, install the <b>Mosquitto broker</b> add-on first.')}
-    else list.innerHTML=`<div class="small muted">${auto?'Found on your network. Click to use it:':'Click one to use it:'}</div>`+j.brokers.map(x=>`<button class="broker" onclick="useBroker('${esc(x.host)}',${x.port})">${icon('check')}<span class="grow"><b>${esc(x.host)}</b> <span class="faint small">${esc(x.ip)}:${x.port}</span></span><span class="tag">${esc(x.what)}</span></button>`).join('');
+    else list.innerHTML=`<div class="small muted">${auto?'Found on your network. Click to use it:':'Click one to use it:'}</div>`+j.brokers.map(x=>`<button class="broker" data-host="${esc(x.host)}" onclick="useBroker(this.dataset.host,${x.port})">${icon('check')}<span class="grow"><b>${esc(x.host)}</b> <span class="faint small">${esc(x.ip)}:${x.port}</span></span><span class="tag">${esc(x.what)}</span></button>`).join('');
   }catch(e){if(!auto)toast('Search failed',true)}
   b.disabled=false;b.textContent='Find broker';
 }

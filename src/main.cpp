@@ -21,6 +21,7 @@
 #include "aok_firmware.h"
 #include "aok_hold.h"
 #include "aok_pairing.h"
+#include "aok_pins.h"
 #include "aok_hosts.h"
 #include "aok_request.h"
 #include "aok_auth.h"
@@ -619,24 +620,24 @@ uint32_t newSomfyAddress(const BlindCfg* list, size_t n) {
   }
 }
 
-void blindToJson(size_t i, JsonObject o) {
-  o["id"] = cfg[i].id; o["name"] = cfg[i].name; o["channels"] = maskText(cfg[i].mask);
-  o["open_ms"] = cfg[i].openMs; o["close_ms"] = cfg[i].closeMs; o["invert"] = cfg[i].invert;
-  o["start_ms"] = cfg[i].startMs;
-  o["tilt_ms"] = cfg[i].tiltMs;
+void blindToJson(const BlindCfg& b, JsonObject o) {
+  o["id"] = b.id; o["name"] = b.name; o["channels"] = maskText(b.mask);
+  o["open_ms"] = b.openMs; o["close_ms"] = b.closeMs; o["invert"] = b.invert;
+  o["start_ms"] = b.startMs;
+  o["tilt_ms"] = b.tiltMs;
   JsonArray pr = o["presets"].to<JsonArray>();
   for (int k = 0; k < 4; ++k) {
-    if (cfg[i].presetPos[k] < 0) continue;
+    if (b.presetPos[k] < 0) continue;
     JsonObject x = pr.add<JsonObject>();
-    x["name"] = cfg[i].presetName[k]; x["position"] = cfg[i].presetPos[k];
+    x["name"] = b.presetName[k]; x["position"] = b.presetPos[k];
   }
-  o["favourite"] = cfg[i].favourite; o["device_class"] = cfg[i].deviceClass; o["room"] = cfg[i].room;
-  o["type"] = cfg[i].somfy ? "somfy" : "aok";
-  if (cfg[i].somfy) {
-    o["somfy_address"] = hex(cfg[i].somfyAddr, 6);
-    o["somfy_code"] = somfyCode(cfg[i].somfyAddr);
+  o["favourite"] = b.favourite; o["device_class"] = b.deviceClass; o["room"] = b.room;
+  o["type"] = b.somfy ? "somfy" : "aok";
+  if (b.somfy) {
+    o["somfy_address"] = hex(b.somfyAddr, 6);
+    o["somfy_code"] = somfyCode(b.somfyAddr);
     JsonArray r = o["somfy_remotes"].to<JsonArray>();
-    for (uint8_t k = 0; k < cfg[i].somfyRemoteCount; ++k) r.add(hex(cfg[i].somfyRemote[k], 6));
+    for (uint8_t k = 0; k < b.somfyRemoteCount; ++k) r.add(hex(b.somfyRemote[k], 6));
   }
 }
 
@@ -650,7 +651,10 @@ uint16_t parseChannels(const String& text) {
   return mask;
 }
 
-bool blindsFromJson(JsonArrayConst arr, String& err) {
+constexpr size_t kMaxSaved = 3999;  // the flash store drops a longer text without saying so
+
+// checkOnly: say whether it would work, and change nothing
+bool blindsFromJson(JsonArrayConst arr, String& err, bool checkOnly = false) {
   BlindCfg next[kMaxBlinds];
   size_t n = 0;
   for (JsonObjectConst o : arr) {
@@ -706,6 +710,12 @@ bool blindsFromJson(JsonArrayConst arr, String& err) {
     }
     next[n++] = b;
   }
+  if (checkOnly) {
+    JsonDocument saved;
+    for (size_t i = 0; i < n; ++i) blindToJson(next[i], saved.add<JsonObject>());
+    if (measureJson(saved) > kMaxSaved) { err = "too much to save: use shorter names or fewer presets"; return false; }
+    return true;
+  }
   for (size_t i = 0; i < n; ++i) {
     if (next[i].somfy && !next[i].somfyAddr) next[i].somfyAddr = newSomfyAddress(next, n);
   }
@@ -729,7 +739,7 @@ bool blindsFromJson(JsonArrayConst arr, String& err) {
 
 void saveBlinds() {
   JsonDocument d; JsonArray a = d.to<JsonArray>();
-  for (size_t i = 0; i < blindCount; ++i) blindToJson(i, a.add<JsonObject>());
+  for (size_t i = 0; i < blindCount; ++i) blindToJson(cfg[i], a.add<JsonObject>());
   String s; serializeJson(d, s); prefs.putString("blinds", s);
 }
 
@@ -1550,8 +1560,7 @@ void onMqtt(char* t, byte* payload, unsigned int len) {
 
 void ensureMqtt() {
   if (safeMode) return;
-  if (apMode && WiFi.status() != WL_CONNECTED) return;
-  if (WiFi.status() != WL_CONNECTED || !net.mqttHost.length() || mqtt.connected()) return;
+  if (!netUp() || !net.mqttHost.length() || mqtt.connected()) return;
   if (lastMqttTryMs && millis() - lastMqttTryMs < mqttRetryMs) return;
   // Connecting can block for seconds when the broker is down; a blind waiting for its
   // timed Stop must never wait behind it.
@@ -1788,14 +1797,17 @@ bool runScene(const String& key, const String& source, String& err) {
   if (s < 0) { err = String("no scene called ") + k; return false; }
   LOGI("Scene %s (%s)", scenes[s].name.c_str(), source.c_str());
   bool any = false;
+  String notes;
   for (uint8_t n = 0; n < scenes[s].count; ++n) {
     const int i = findBlind(scenes[s].items[n].id);
     if (i < 0) continue;
     String e;
     if (handleBlindCommand(i, String(scenes[s].items[n].position), source, e)) any = true;
     else LOGW("Scene %s, %s: %s", scenes[s].name.c_str(), cfg[i].name.c_str(), e.c_str());
+    if (e.length()) notes += (notes.length() ? "; " : "") + cfg[i].name + ": " + e;
   }
   if (!any) { err = "no blind in the scene could move"; return false; }
+  err = notes;
   return true;
 }
 
@@ -1820,7 +1832,7 @@ void automationToJson(JsonObject o) {
   }
 }
 
-bool automationFromJson(JsonObjectConst o, String& err) {
+bool automationFromJson(JsonObjectConst o, String& err, bool checkOnly = false) {
   Scene nextScenes[kMaxScenes]; size_t ns = 0;
   for (JsonObjectConst x : o["scenes"].as<JsonArrayConst>()) {
     if (ns >= kMaxScenes) { err = "up to 8 scenes"; return false; }
@@ -1851,6 +1863,10 @@ bool automationFromJson(JsonObjectConst o, String& err) {
     s.target = x["target"] | "all"; s.action = x["action"] | "OPEN"; s.action.toUpperCase();
     if (s.when != When::Time && (isnan(o["latitude"] | NAN))) { err = "set your location to use sunrise or sunset"; return false; }
     nextSched[nh++] = s;
+  }
+  if (checkOnly) {
+    if (measureJson(o) > kMaxSaved) { err = "too much to save: use fewer scenes or schedules"; return false; }
+    return true;
   }
   for (size_t k = 0; k < ns; ++k) scenes[k] = nextScenes[k];
   sceneCount = ns;
@@ -2316,6 +2332,17 @@ bool bodyJson(JsonDocument& d) {
 
 void buildState(JsonDocument& d, bool lite);
 
+// Anyone on the network can read the state and settings until there's an admin password, so they
+// don't get the remote's codes: with those, any transmitter can move the blinds.
+void hideCodes(JsonDocument& d) {
+  if (adminSet()) return;
+  JsonObject r = d["remote"];
+  for (const char* k : {"prefix", "remote_id", "open", "close", "stop", "prog", "own_id", "own_prefix", "own_codes", "extra", "learn_status"}) r.remove(k);
+  for (JsonObject b : d["blinds"].as<JsonArray>()) for (const char* k : {"somfy_address", "somfy_code", "somfy_remotes"}) b.remove(k);
+  if (!d["frames"].isNull()) d["frames"].to<JsonArray>();
+  d["somfy"].remove("status");
+}
+
 void handleState() {
   if (!authed(true)) return;
   const bool lite = web.hasArg("lite");  // frequent polls skip frames and calibration history
@@ -2349,7 +2376,7 @@ void buildState(JsonDocument& d, bool lite) {
   JsonArray bl = d["blinds"].to<JsonArray>();
   for (size_t i = 0; i < blindCount; ++i) {
     JsonObject o = bl.add<JsonObject>();
-    blindToJson(i, o);
+    blindToJson(cfg[i], o);
     int pos; Motion mo; displayState(i, pos, mo);
     o["position"] = pos; o["motion"] = motionName(mo); o["target"] = st[i].target; o["source"] = st[i].lastSource;
     o["group"] = isGroup(i);
@@ -2408,6 +2435,7 @@ void buildState(JsonDocument& d, bool lite) {
   d["build"] = "wifi";
 #endif
   d["ota"] = aok::otaKey();  // the update manifest key for this board's OTA file
+  hideCodes(d);
 }
 
 // Live updates: push the light state to open pages several times a second while
@@ -2441,7 +2469,8 @@ void handleConfigGet() {
   p["gdo0"] = pins.gdo0; p["gdo2"] = pins.gdo2; p["led"] = pins.led; p["mhz"] = pins.mhz; p["pa_dbm"] = pins.paDbm; p["rx_bw"] = pins.rxBw;
   remoteToJson(d["remote"].to<JsonObject>());
   JsonArray b = d["blinds"].to<JsonArray>();
-  for (size_t i = 0; i < blindCount; ++i) blindToJson(i, b.add<JsonObject>());
+  for (size_t i = 0; i < blindCount; ++i) blindToJson(cfg[i], b.add<JsonObject>());
+  hideCodes(d);
   sendJson(d);
 }
 
@@ -2490,6 +2519,12 @@ void handleNetworkPost() {
     sendError("re-sync after: 0 (off) to 100 moves");
     return;
   }
+  const String mqttHost = d["mqtt_host"] | net.mqttHost, mqttPass = d["mqtt_pass"] | "";
+  const bool newBroker = mqttHost != net.mqttHost;
+  if (newBroker && mqttHost.length() && !mqttPass.length() && net.mqttPass.length() && String(d["mqtt_user"] | net.mqttUser).length()) {
+    sendError("the broker's address changed: enter the MQTT password again");
+    return;
+  }
   bool reboot = false;
   if (d["ssid"].is<const char*>()) { String v = d["ssid"].as<String>(); if (v != net.ssid) { net.ssid = v; reboot = true; } }
   if (d["pass"].is<const char*>() && d["pass"].as<String>().length()) { net.pass = d["pass"].as<String>(); reboot = true; }
@@ -2506,10 +2541,10 @@ void handleNetworkPost() {
     else web.sendHeader("Set-Cookie", String(kSessionCookie) + "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     LOGI(passClear ? "Admin password cleared: the page is back to Wi-Fi setup only" : passSet ? "Admin password set" : "Admin password changed");
   }
-  if (d["mqtt_host"].is<const char*>()) net.mqttHost = d["mqtt_host"].as<String>();
+  if (newBroker) { net.mqttHost = mqttHost; net.mqttPass = ""; }  // the old broker's password never goes to a new one
   if (d["mqtt_port"].is<int>()) net.mqttPort = d["mqtt_port"];
   if (d["mqtt_user"].is<const char*>()) net.mqttUser = d["mqtt_user"].as<String>();
-  if (d["mqtt_pass"].is<const char*>() && d["mqtt_pass"].as<String>().length()) net.mqttPass = d["mqtt_pass"].as<String>();
+  if (mqttPass.length()) net.mqttPass = mqttPass;
   if (d["base_topic"].is<const char*>() && d["base_topic"].as<String>().length()) net.base = slug(d["base_topic"].as<String>());
   if (d["discovery_prefix"].is<const char*>() && d["discovery_prefix"].as<String>().length()) net.discovery = d["discovery_prefix"].as<String>();
   if (d["brand"].is<const char*>()) { String v = d["brand"].as<String>(); v.trim(); if (v.length() && v.length() <= 24) net.brand = v; }
@@ -2528,13 +2563,32 @@ void handleNetworkPost() {
   JsonDocument r; r["ok"] = true; r["rebooting"] = reboot; sendJson(r);
 }
 
+bool pinsFromJson(JsonObjectConst d, Pins& out, String& err) {
+  Pins p = pins;
+  const struct { const char* key; int& value; } numbers[] = {{"sck", p.sck}, {"miso", p.miso}, {"mosi", p.mosi}, {"cs", p.cs},
+    {"gdo0", p.gdo0}, {"gdo2", p.gdo2}, {"led", p.led}, {"pa_dbm", p.paDbm}, {"rx_bw", p.rxBw}};
+  for (const auto& x : numbers) {
+    if (d[x.key].isNull()) continue;
+    if (!d[x.key].is<int>()) { err = String(x.key) + " must be a whole number"; return false; }
+    x.value = d[x.key];
+  }
+  if (!d["mhz"].isNull()) p.mhz = d["mhz"] | 0.0f;
+  const aok::PinUse use[] = {{"SCK", p.sck, true}, {"MISO", p.miso, false}, {"MOSI", p.mosi, true}, {"CSN", p.cs, true},
+    {"GDO0", p.gdo0, true}, {"GDO2", p.gdo2, false}, {"LED", p.led, true}};
+  err = aok::pinsProblem(use, 7).c_str();
+  if (err.length()) return false;
+  if (!aok::mhzValid(p.mhz)) { err = "the frequency must be one the radio can tune to, such as 433.92"; return false; }
+  if (p.paDbm < -30 || p.paDbm > 12) { err = "the transmit power must be -30 to 12 dBm"; return false; }
+  if (p.rxBw < 0 || p.rxBw > 812) { err = "the receive bandwidth must be 0 (automatic) to 812 kHz"; return false; }
+  out = p;
+  return true;
+}
+
 void handlePinsPost() {
   if (!authed()) return;
   JsonDocument d; if (!bodyJson(d)) return;
-  pins.sck = d["sck"] | pins.sck; pins.miso = d["miso"] | pins.miso; pins.mosi = d["mosi"] | pins.mosi;
-  pins.cs = d["cs"] | pins.cs; pins.gdo0 = d["gdo0"] | pins.gdo0; pins.gdo2 = d["gdo2"] | pins.gdo2;
-  pins.led = d["led"] | pins.led; pins.mhz = d["mhz"] | pins.mhz; pins.paDbm = d["pa_dbm"] | pins.paDbm;
-  pins.rxBw = constrain(static_cast<int>(d["rx_bw"] | pins.rxBw), 0, 812);
+  String err;
+  if (!pinsFromJson(d.as<JsonObjectConst>(), pins, err)) { sendError(err); return; }
   savePins();
   scheduleReboot(1500);
   JsonDocument r; r["ok"] = true; r["rebooting"] = true; sendJson(r);
@@ -2559,7 +2613,7 @@ void handleBlindsPost() {
   JsonDocument d; if (!bodyJson(d)) return;
   String err;
   const bool hadSomfy = anySomfy();
-  if (!blindsFromJson(d["blinds"].as<JsonArrayConst>(), err)) { sendError(err); return; }
+  if (!blindsFromJson(d["blinds"].as<JsonArrayConst>(), err, true) || !blindsFromJson(d["blinds"].as<JsonArrayConst>(), err)) { sendError(err); return; }
   saveBlinds();
   requestPositionSave();
   stateRev++;
@@ -2653,7 +2707,7 @@ bool portOpen(const IPAddress& ip, uint16_t port) {
 void handleMqttDiscover() {
   if (!authed()) return;
   if (anyMoving()) { sendError("blinds are moving: search again when they've stopped", 409); return; }
-  if (WiFi.status() != WL_CONNECTED) { sendError("join your Wi-Fi first, then search for the broker"); return; }
+  if (!netUp()) { sendError("join your Wi-Fi first, then search for the broker"); return; }
   if (!mdnsReady && MDNS.begin(net.hostname.c_str())) { MDNS.addService("http", "tcp", 80); mdnsReady = true; }
   JsonDocument d;
   JsonArray a = d["brokers"].to<JsonArray>();
@@ -2678,11 +2732,12 @@ void handleMqttTest() {
   if (!authed()) return;
   if (anyMoving()) { sendError("blinds are moving: test again when they've stopped", 409); return; }
   JsonDocument d; if (!bodyJson(d)) return;
-  if (WiFi.status() != WL_CONNECTED) { sendError("the bridge isn't on Wi-Fi yet"); return; }
+  if (!netUp()) { sendError("the bridge isn't on your network yet"); return; }
   const String host = d["host"] | net.mqttHost;
   const uint16_t port = d["port"] | net.mqttPort;
   const String user = d["user"] | net.mqttUser;
   String pass = d["pass"] | "";
+  if (!pass.length() && user.length() && host != net.mqttHost && net.mqttPass.length()) { sendError("enter the MQTT password: the saved one is only for the saved broker"); return; }
   if (!pass.length() && user == net.mqttUser) pass = net.mqttPass;
   if (!host.length()) { sendError("enter the broker address"); return; }
   WiFiClient wc;
@@ -2749,10 +2804,76 @@ void handleBackup() {
   p["gdo0"] = pins.gdo0; p["gdo2"] = pins.gdo2; p["led"] = pins.led; p["mhz"] = pins.mhz; p["pa_dbm"] = pins.paDbm; p["rx_bw"] = pins.rxBw;
   remoteToJson(d["remote"].to<JsonObject>());
   JsonArray b = d["blinds"].to<JsonArray>();
-  for (size_t i = 0; i < blindCount; ++i) blindToJson(i, b.add<JsonObject>());
+  for (size_t i = 0; i < blindCount; ++i) blindToJson(cfg[i], b.add<JsonObject>());
   automationToJson(d["automation"].to<JsonObject>());
   web.sendHeader("Content-Disposition", String("attachment; filename=") + net.hostname + "-backup.json");
   sendJson(d);
+}
+
+// Is everything in a backup something this bridge can run with? Checked before any of it is used.
+bool backupOk(const JsonDocument& d, String& err) {
+  String where;
+  const auto number = [&](JsonObjectConst o, const char* key, long low, long high) {
+    const JsonVariantConst v = o[key];
+    if (v.isNull() || (v.is<long>() && v.as<long>() >= low && v.as<long>() <= high)) return true;
+    err = where + key + " must be " + low + " to " + high;
+    return false;
+  };
+  const auto text = [&](JsonObjectConst o, const char* key, size_t longest) {
+    const JsonVariantConst v = o[key];
+    if (v.isNull() || (v.is<const char*>() && strlen(v.as<const char*>()) <= longest)) return true;
+    err = where + key + " must be a text of up to " + longest + " characters";
+    return false;
+  };
+  const auto code = [&](JsonVariantConst v, const char* key, size_t digits) {
+    const char* t = v | (v.isNull() ? "" : "?");
+    if (strlen(t) <= digits && strspn(t, "0123456789abcdefABCDEF") == strlen(t)) return true;
+    err = where + key + " isn't a valid code";
+    return false;
+  };
+  for (const char* k : {"network", "pins", "remote", "automation"}) if (!d[k].isNull() && !d[k].is<JsonObjectConst>()) { err = String(k) + " is damaged"; return false; }
+  if (!d["blinds"].isNull() && !d["blinds"].is<JsonArrayConst>()) { err = "blinds is damaged"; return false; }
+
+  where = "network: ";
+  const JsonObjectConst n = d["network"];
+  for (const char* k : {"hostname", "tz", "tz_name", "base_topic", "discovery_prefix"}) if (!text(n, k, 63)) return false;
+  for (const char* k : {"mqtt_host", "mqtt_user"}) if (!text(n, k, 128)) return false;
+  if (!text(n, "brand", 24) || !text(n, "extra_hosts", 260) || !number(n, "mqtt_port", 1, 65535) || !number(n, "resync_after", 0, 100)) return false;
+  if (strpbrk(n["discovery_prefix"] | "", "+#")) { err = where + "discovery_prefix can't have + or # in it"; return false; }
+  std::string hosts;
+  if (aok::parseHostList(n["extra_hosts"] | "", hosts) < 0) { err = where + "extra_hosts must be up to 4 names"; return false; }
+
+  Pins p;
+  if (!d["pins"].isNull() && !pinsFromJson(d["pins"].as<JsonObjectConst>(), p, err)) { err = "pins: " + err + ". To keep this board's own wiring, take \"pins\" out of the file"; return false; }
+
+  where = "remote: ";
+  const JsonObjectConst r = d["remote"];
+  for (const char* k : {"prefix", "own_prefix"}) if (!code(r[k], k, 6)) return false;
+  for (const char* k : {"remote_id", "own_id"}) if (!code(r[k], k, 2)) return false;
+  for (const char* k : {"open", "close", "stop", "prog"}) if (!code(r[k], k, 4)) return false;
+  for (JsonVariantConst c : r["own_codes"].as<JsonArrayConst>()) if (!code(c, "own_codes", 4)) return false;
+  if (r["extra"].size() > 3) { err = where + "up to 3 extra remotes"; return false; }
+  for (JsonObjectConst x : r["extra"].as<JsonArrayConst>()) if (!code(x["prefix"], "extra", 6) || !code(x["remote_id"], "extra", 2)) return false;
+  const JsonObjectConst t = r["timings"];
+  if (!number(t, "short", 50, 5000) || !number(t, "long", 50, 5000) || !number(t, "sync_high", 100, 30000) || !number(t, "sync_low", 100, 30000) ||
+      !number(t, "gap", 0, 65535) || !number(t, "repeats", 1, 50)) return false;
+
+  for (JsonObjectConst b : d["blinds"].as<JsonArrayConst>()) {
+    where = String(b["name"] | "a blind") + ": ";
+    if (!text(b, "name", 64) || !text(b, "room", 64) || !text(b, "device_class", 32)) return false;
+    if (!number(b, "open_ms", 1000, 300000) || !number(b, "close_ms", 1000, 300000) || !number(b, "start_ms", 0, 3000) || !number(b, "tilt_ms", 0, 5000) ||
+        !number(b, "favourite", -1, 100) || !number(b, "somfy_code", 0, 65535)) return false;
+    if (b["presets"].size() > 4) { err = where + "up to 4 presets"; return false; }
+    for (JsonObjectConst x : b["presets"].as<JsonArrayConst>()) if (!text(x, "name", 64) || !number(x, "position", 0, 100)) return false;
+    if (!code(b["somfy_address"], "somfy_address", 6)) return false;
+    if (b["somfy_remotes"].size() > kSomfyRemotes) { err = where + "up to 3 Somfy remotes"; return false; }
+    for (JsonVariantConst c : b["somfy_remotes"].as<JsonArrayConst>()) if (!code(c, "somfy_remotes", 6)) return false;
+  }
+  where = "automation: ";
+  const JsonObjectConst au = d["automation"];
+  for (JsonObjectConst x : au["scenes"].as<JsonArrayConst>()) if (!text(x, "name", 64)) return false;
+  for (JsonObjectConst x : au["schedules"].as<JsonArrayConst>()) if (!text(x, "target", 72) || !text(x, "action", 72)) return false;
+  return (d["blinds"].isNull() || blindsFromJson(d["blinds"].as<JsonArrayConst>(), err, true)) && (au.isNull() || automationFromJson(au, err, true));
 }
 
 void handleRestore() {
@@ -2760,32 +2881,33 @@ void handleRestore() {
   JsonDocument d; if (!bodyJson(d)) return;
   if (String(d["app"] | "") != "aok-blind-bridge") { sendError("that isn't a blind bridge backup file"); return; }
   String err;
-  if (d["blinds"].is<JsonArrayConst>() && !blindsFromJson(d["blinds"].as<JsonArrayConst>(), err)) { sendError(err); return; }
+  if (!backupOk(d, err)) { sendError("nothing was restored: " + err); return; }
+  if (d["blinds"].is<JsonArrayConst>()) blindsFromJson(d["blinds"].as<JsonArrayConst>(), err);
+  String note;
   JsonObjectConst n = d["network"];
   if (!n.isNull()) {
-    net.hostname = n["hostname"] | net.hostname; net.brand = n["brand"] | net.brand;
+    if (strlen(n["hostname"] | "")) { net.hostname = slug(n["hostname"].as<String>()); net.hostname.replace("_", "-"); }
+    if (strlen(n["brand"] | "")) net.brand = n["brand"].as<String>();
+    if (net.mqttPass.length() && net.mqttHost != (n["mqtt_host"] | net.mqttHost.c_str())) {
+      net.mqttPass = "";  // the old broker's password never goes to a new one
+      note = "The backup has another MQTT broker: enter its password under Settings";
+    }
     net.tz = n["tz"] | net.tz; net.tzName = n["tz_name"] | net.tzName;
     net.mqttHost = n["mqtt_host"] | net.mqttHost; net.mqttPort = n["mqtt_port"] | net.mqttPort;
-    net.mqttUser = n["mqtt_user"] | net.mqttUser; net.base = n["base_topic"] | net.base;
-    net.discovery = n["discovery_prefix"] | net.discovery;
+    net.mqttUser = n["mqtt_user"] | net.mqttUser; if (strlen(n["base_topic"] | "")) net.base = slug(n["base_topic"].as<String>());
+    if (strlen(n["discovery_prefix"] | "")) net.discovery = n["discovery_prefix"].as<String>();
     std::string hosts;
     if (n["extra_hosts"].is<const char*>() && aok::parseHostList(n["extra_hosts"].as<const char*>(), hosts) >= 0) net.extraHosts = hosts.c_str();
     net.resyncEvery = constrain(static_cast<int>(n["resync_after"] | net.resyncEvery), 0, 100);
     net.resyncThrough = n["resync_through"] | net.resyncThrough;
   }
-  JsonObjectConst p = d["pins"];
-  if (!p.isNull()) {
-    pins.sck = p["sck"] | pins.sck; pins.miso = p["miso"] | pins.miso; pins.mosi = p["mosi"] | pins.mosi;
-    pins.cs = p["cs"] | pins.cs; pins.gdo0 = p["gdo0"] | pins.gdo0; pins.gdo2 = p["gdo2"] | pins.gdo2;
-    pins.led = p["led"] | pins.led; pins.mhz = p["mhz"] | pins.mhz; pins.paDbm = p["pa_dbm"] | pins.paDbm;
-    pins.rxBw = p["rx_bw"] | pins.rxBw;
-  }
+  if (!d["pins"].isNull()) pinsFromJson(d["pins"].as<JsonObjectConst>(), pins, err);
   if (!d["remote"].isNull()) remoteFromJson(d["remote"].as<JsonObjectConst>());
-  if (!d["automation"].isNull() && !automationFromJson(d["automation"].as<JsonObjectConst>(), err)) LOGW("Backup schedules skipped: %s", err.c_str());
+  if (!d["automation"].isNull()) automationFromJson(d["automation"].as<JsonObjectConst>(), err);
   saveNet(); savePins(); saveRemote(); saveBlinds(); savePositions(); saveAutomation();
   LOGI("Settings restored from a backup (%u blinds), restarting", static_cast<unsigned>(blindCount));
   scheduleReboot(1500);
-  JsonDocument r; r["ok"] = true; r["rebooting"] = true; sendJson(r);
+  JsonDocument r; r["ok"] = true; r["rebooting"] = true; if (note.length()) r["note"] = note; sendJson(r);
 }
 
 void handleAutomationGet() {
@@ -2804,7 +2926,7 @@ void handleAutomationPost() {
   if (!authed()) return;
   JsonDocument d; if (!bodyJson(d)) return;
   String err;
-  if (!automationFromJson(d.as<JsonObjectConst>(), err)) { sendError(err); return; }
+  if (!automationFromJson(d.as<JsonObjectConst>(), err, true) || !automationFromJson(d.as<JsonObjectConst>(), err)) { sendError(err); return; }
   saveAutomation();
   discoveryPending = true;
   stateRev++;
@@ -2817,7 +2939,7 @@ void handleScenePost() {
   JsonDocument d; if (!bodyJson(d)) return;
   String err;
   if (!runScene(d["id"] | "", "web", err)) { sendError(err); return; }
-  sendOk();
+  sendOk(err);
 }
 
 void handleLockPost() {
@@ -3010,7 +3132,7 @@ void handleFreqScan() {
 void handleReboot() { if (!authed(true)) return; LOGI("Restart requested from the web page"); sendOk(); scheduleReboot(800); }
 
 void handleLog() {
-  if (!authed(true)) return;
+  if (!authed()) return;  // it names remotes and Somfy codes
   const uint32_t after = web.hasArg("after") ? strtoul(web.arg("after").c_str(), nullptr, 10) : 0;
   const bool text = web.hasArg("format") && web.arg("format") == "text";
   const uint32_t first = logSeq > kLogLines ? logSeq - kLogLines + 1 : 1;
@@ -3395,7 +3517,7 @@ void updateLed() {
   bool on;
   if (now - lastRxFlashMs < 120) on = true;
   else if (apMode) on = (now / 150) % 2;                         // fast blink: setup portal
-  else if (WiFi.status() != WL_CONNECTED) on = (now / 600) % 2;   // slow blink: joining Wi-Fi
+  else if (!netUp()) on = (now / 600) % 2;   // slow blink: joining Wi-Fi
   else if (!radioReady) on = (now / 1000) % 4 == 0;               // blip: radio missing
   else on = net.mqttHost.length() && !mqtt.connected() ? (now / 1000) % 2 : true;
   ledSet(on);
