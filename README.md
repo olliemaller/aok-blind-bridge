@@ -98,7 +98,7 @@ Go to *Settings → Firmware → Check for updates*. The page downloads the new 
 
 ## Security
 
-- **Admin password.** From 1.8.0 the web page only does Wi-Fi setup until you set an admin password. Until then, blind control, MQTT settings, backup, restore and firmware upload answer *403* with a message saying to set a password. The setup Wi-Fi works as before.
+- **Admin password.** From 1.8.0 the web page only does Wi-Fi setup until you set an admin password. Until then, blind control, MQTT settings, backup, restore and firmware upload answer *403* with a message saying to set a password. From 1.12.0 the logs do too, and the status leaves out the remote's codes, the Somfy addresses and the frames it has heard. The setup Wi-Fi works as before.
 - **Upgrading from 1.7.x with no password.** Nothing changes for Home Assistant: MQTT discovery, commands, scenes and schedules keep working whatever the web password state is. The page shows a banner with a password form on every tab, and its other buttons stop working until you fill it in. Once set, other browsers see the sign-in page.
 - **Signing in (from 1.10.0).** The page has its own sign-in screen. The password never leaves the browser: the page works out a key from it (PBKDF2-HMAC-SHA256, 10,000 rounds, random salt) and proves it knows the key with a one-time code from the bridge. The bridge stores only the salt and key, never the password. After 5 wrong tries from one address, each further try waits 30 s, doubling to 15 minutes. *Keep me signed in on this device* lasts 30 days; otherwise 12 hours without use. The page is plain http, so someone who can watch your network traffic can still see the page and copy a signed-in cookie while it's valid, but not the password.
 - **Changing or removing the password** is under *Settings → Device*, and needs the current password. Removing it puts the page back to setup only. Changing it signs every other browser out.
@@ -106,6 +106,7 @@ Go to *Settings → Firmware → Check for updates*. The page downloads the new 
 - **Other sites can't use the bridge.** It only answers API requests addressed to its own IP address or `.local` name, which blocks DNS rebinding (a trick where a web site points its own name at your bridge). With a password set, the status and the live updates on port 81 need a signed-in browser too, and other sites can't show the page in a frame.
 - **Names from your router.** To open the page as `aok-blinds.lan` or another name your router or local DNS gives the bridge, add it under *Settings → Device → Other names* (up to 4, separated by commas; from 1.9.0). Only the admin can change the list. Add only names your own network answers: each one is a name the bridge trusts.
 - **The setup Wi-Fi is open** (no Wi-Fi password), because people flash from the browser and have no way to read a printed code. It appears on first start, and again if the bridge can't join your Wi-Fi for 45 s. While it's up, anyone in range can join it and open the page. From 1.10.2, once the bridge has a Wi-Fi network saved, the setup Wi-Fi can't change any settings unless you're signed in as admin there; before 1.10.2, with no admin password, anyone on it could change the Wi-Fi settings and take the bridge off your network. First-time setup (no network saved yet) works as before. To change the saved Wi-Fi without signing in, for example after typing the password wrong or getting a new router, use the [web installer](https://blinds.maller.com.au/) over USB: it sets the Wi-Fi with Improv and keeps your settings if you choose not to erase. Set a password, and keep the bridge within range of your Wi-Fi.
+- **Firmware files are checked, not signed (from 1.12.0).** An upload has to be this project's firmware for this chip and board. That catches the wrong file. It doesn't prove who made it, so download firmware only from this project's releases.
 
 ## Reset and removal
 
@@ -153,6 +154,7 @@ pio run -e hw395                       # build (ui/index.html is gzipped into th
 tools/package.sh . dist                # factory + OTA images for ESP32, WT32-ETH01 and ESP32-S3
 g++ -std=c++17 -I include test/test_protocol.cpp -o /tmp/t && /tmp/t   # protocol round-trip tests
 g++ -std=c++17 -I include test/test_logic.cpp -o /tmp/l && /tmp/l      # drift correction and host name checks (test_sun, test_somfy the same way)
+test/run_bridge.sh                                                       # the whole firmware on your computer, after a build
 python3 tools/mock_bridge.py           # fake bridge API at http://localhost:8099 for working on the page
 ```
 
@@ -161,6 +163,7 @@ python3 tools/mock_bridge.py           # fake bridge API at http://localhost:809
 | `src/main.cpp` | Firmware: radio, position model, MQTT, web API, Improv |
 | `include/aok_protocol.h` | Protocol encode/decode, header-only and host-testable |
 | `include/aok_drift.h`, `include/aok_hosts.h`, `include/aok_pairing.h` | Drift-correction decisions, the extra host name checks and the own-ID choice, host-tested by `test/test_logic.cpp` |
+| `include/aok_hold.h`, `include/aok_request.h`, `include/aok_firmware.h`, `include/aok_pins.h` | Which blinds a group leaves out, web request limits, firmware file and GPIO checks, host-tested by `test/test_logic.cpp` and `test/test_bridge.cpp` |
 | `ui/index.html` | The web dashboard |
 | `esphome/` | ESPHome component and example |
 | `site/` | Web installer (deployed to GitHub Pages by the release workflow). ESP Web Tools 10.5.2 is served from `site/vendor/`, copied from the npm package after checking it against the registry's sha512 |
