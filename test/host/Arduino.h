@@ -27,8 +27,8 @@
 #include "esp32-hal-log.h"
 #include "stdlib_noniso.h"
 extern "C" {  // newlib has these, a computer's C library doesn't
-inline char* utoa(unsigned v, char* s, int base) { snprintf(s, 33, base == 16 ? "%x" : "%u", v); return s; }
-inline char* itoa(int v, char* s, int base) { if (base == 16) return utoa(static_cast<unsigned>(v), s, base); snprintf(s, 33, "%d", v); return s; }
+inline char* utoa(unsigned v, char* s, int base) { sprintf(s, base == 16 ? "%x" : "%u", v); return s; }
+inline char* itoa(int v, char* s, int base) { if (base == 16) return utoa(static_cast<unsigned>(v), s, base); sprintf(s, "%d", v); return s; }
 }
 #include "WString.h"
 #include "Stream.h"
