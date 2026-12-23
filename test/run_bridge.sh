@@ -10,7 +10,7 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 python3 tools/embed_ui.py > /dev/null
 g++ -x c++ -std=gnu++17 -w -I test/host -I "$core" -c "$core/stdlib_noniso.c" -o "$out/noniso.o"
-g++ -std=gnu++17 -w -include test/host/Arduino.h -I test/host -I include -I .pio/libdeps/hw395/ArduinoJson/src \
+g++ -O1 -std=gnu++17 -w -include test/host/Arduino.h -I test/host -I include -I .pio/libdeps/hw395/ArduinoJson/src \
   -I "$srv" -I "$core" -I "$fw/tools/sdk/esp32/include/nghttp/port/include" \
   -DARDUINO=10812 -DARDUINOJSON_ENABLE_PROGMEM=0 "$@" \
   test/test_bridge.cpp "$core"/{WString,Print,Stream,IPAddress}.cpp "$srv"/{WebServer,Parsing}.cpp "$srv/detail/mimetable.cpp" \

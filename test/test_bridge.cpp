@@ -44,8 +44,8 @@ static std::string head(const std::string& method, const std::string& path, size
          "\r\nContent-Length: " + std::to_string(len) + "\r\n\r\n";
 }
 static Reply answer(const std::shared_ptr<FakeSocket>& s) {
-  for (int k = 0; k < 20 && WiFiServer::next; ++k) loop();
-  loop();
+  const uint32_t t = millis();
+  while (WiFiServer::next || (s.use_count() > 1 && millis() - t < 60000)) loop();
   const size_t cut = s->out.find("\r\n\r\n");
   return {s->out.size() > 12 ? std::atoi(s->out.c_str() + 9) : 0, cut == std::string::npos ? "" : s->out.substr(cut + 4)};
 }
@@ -167,11 +167,71 @@ static void testGroups() {
   CHECK(runScene("s", "web", e)); CHECK(moved() == 0b101);
 }
 
+static void testRequests() {
+  fresh();
+  uint32_t t = millis();
+  const auto took = [&] { const uint32_t ms = millis() - t; t = millis(); return ms; };
+  const std::string cmd = R"({"id":"a","cmd":"CLOSE"})";
+  CHECK(http("POST", "/api/command", cmd).code == 200); CHECK(moves(1) == 1);
+  // a slow but honest one still works
+  fresh(); CHECK(answer(request(head("POST", "/api/command", cmd.size()) + cmd, 5000)).code == 200);
+  took();
+  // too large, or saying it will be
+  CHECK(http("POST", "/api/command", std::string(100000, ' ')).code == 413); CHECK(took() < 1000);
+  CHECK(answer(request(head("POST", "/api/command", 2000000000) + "{")).code == 408); CHECK(took() < 7000);
+  // one that dribbles on: a timed Stop still goes out on time, and the page answers again after
+  fresh(); command(A, "85"); sent.clear(); const uint32_t moveStart = millis();
+  { auto s = request(head("POST", "/api/command", 1000)); for (int k = 1; k < 200; ++k) s->in.push_back({fake::us + k * 900000ull, ' '});
+    t = millis(); CHECK(answer(s).code == 408); CHECK(took() < 7000); }
+  CHECK(!sent.empty() && sent[0].action == aok::Action::Stop && sent[0].ms - moveStart < 2600);
+  // headers without an end, a form that never closes, thousands of arguments
+  CHECK(answer(request("GET / HTTP/1.1\r\nX: " + std::string(100000, 'a'))).code == 413); CHECK(took() < 1000);
+  { std::string many = "GET /?"; for (int k = 0; k < 5000; ++k) many += "a&"; CHECK(answer(request(many + " HTTP/1.1\r\n\r\n")).code == 413); }
+  CHECK(answer(request(head("POST", "/api/command", 5000, "multipart/form-data; boundary=x") + "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb")).code == 415);
+  CHECK(answer(request(head("POST", "/update", 5000, "multipart/form-data; boundary=x") + "--x\r\n")).code == 415); CHECK(took() < 1000);
+  // the browser goes away half way
+  { auto s = request(head("POST", "/api/command", 1000) + "{"); s->open = false; answer(s); CHECK(took() < 1000); }
+  CHECK(http("GET", "/api/state").code == 200);
+}
+
+static std::string image(const std::string& marks, char chip = aok::kChipId, size_t size = 300000) {
+  std::string s(size, '\0');
+  s[0] = '\xE9'; s[12] = chip; s.replace(32, 4, "\x32\x54\xCD\xAB");
+  s.replace(HTTP_RAW_BUFLEN - 5, marks.size(), marks);  // across two chunks
+  return s;
+}
+static Reply flash(const std::string& file) { const Reply r = http("POST", "/update", file, "application/octet-stream"); return r; }
+
+static void testUpdate() {
+  fresh();
+  const std::string good = image(aok::kBuildMark);
+  Reply r = flash(good); CHECK(r.code == 200 && Update.activated && Update.data == good && rebootPending);
+  const auto refused = [&](const std::string& f, const char* why) { fresh(); Update = FakeUpdate(); r = flash(f); CHECK(r.code == 500 && has(r, why)); CHECK(!Update.activated && !rebootPending); };
+  refused("hello", "isn't ESP32 firmware");
+  refused(std::string(300000, '\xFF'), "isn't ESP32 firmware");
+  refused("", "isn't ESP32 firmware");
+  { std::string boot = image(aok::kBuildMark); boot[32] = boot[33] = '\xFF'; refused(boot, "isn't ESP32 firmware"); }
+  refused(image(aok::kBuildMark, 5), "another chip");
+  refused(image("aok-blind-bridge build:ota_other;"), "another board");
+  refused(image("some other project"), "isn't for this bridge");
+  // releases before the build mark can still go back on
+  fresh(); CHECK(flash(image(std::string("https://github.com/olliemaller/aok-blind-bridge") + (aok::otaKey() == "ota_eth" ? " Ethernet up, IP %s" : ""))).code == 200);
+  // Wi-Fi drops out for a few seconds: carries on. The browser goes away: nothing is activated.
+  fresh(); { auto s = request(head("POST", "/update", good.size(), "application/octet-stream") + good); for (size_t k = 100000; k < s->in.size(); ++k) s->in[k].first += 6000000; CHECK(answer(s).code == 200); }
+  fresh(); Update = FakeUpdate(); { auto s = request(head("POST", "/update", good.size(), "application/octet-stream") + good.substr(0, 90000)); s->open = false; answer(s); CHECK(!Update.activated && !Update.running); }
+  // not signed in: turned away before anything is written, and at once
+  for (bool password : {true, false}) { fresh(password); cookie = "x"; Update = FakeUpdate(); r = flash(good); CHECK(r.code == 401 && Update.data.empty() && !Update.running); }
+  // a blind on its way still gets its Stop
+  fresh(); command(A, "50"); sent.clear(); { auto s = request(head("POST", "/update", good.size(), "application/octet-stream") + good, 30); CHECK(answer(s).code == 200); } CHECK(!sent.empty() && sent[0].action == aok::Action::Stop && near(st[A].position, 50));
+}
+
 int main() {
   listen();
   setup();
   testStop();
   testGroups();
+  testRequests();
+  testUpdate();
   if (failures) { std::printf("%d failed\n", failures); return 1; }
   std::printf("bridge ok\n");
   return 0;

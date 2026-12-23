@@ -3,7 +3,9 @@
 #include <string>
 
 #include "aok_drift.h"
+#include "aok_firmware.h"
 #include "aok_hold.h"
+#include "aok_request.h"
 #include "aok_hosts.h"
 #include "aok_pairing.h"
 #include "aok_variant.h"
@@ -101,7 +103,28 @@ int main() {
   CHECK(aok::heldPart(0b0011, 0b0110) == 0b0010);  // overlapping groups
   CHECK(aok::heldPart(0b0010, 0b0111) == 0);       // one blind of a held group still moves
   CHECK(aok::heldPart(0b0001, 0b0110) == 0);
+  // firmware images: this chip, this project, this board (test_bridge.cpp tries whole uploads)
+  CHECK(std::string(aok::kBuildMark) == std::string(aok::kBuildMark, aok::kBuildMarkName) + aok::otaKey() + ";");
+  const auto check = [](const std::string& marks, char chip) {
+    std::string f(64, '\0');
+    f[0] = '\xE9'; f[12] = chip; f.replace(32, 4, "\x32\x54\xCD\xAB"); f += marks;
+    aok::ImageCheck c;
+    for (char b : f) { const uint8_t u = static_cast<uint8_t>(b); c.feed(&u, 1); }
+    return c.problem(true) == nullptr;
+  };
+  CHECK(check(aok::kBuildMark, aok::kChipId) && !check(aok::kBuildMark, aok::kChipId ? 0 : 9));
+  CHECK(!check("aok-blind-bridge build:ota_x;", aok::kChipId) && !check("aok-blind-bridge build:", aok::kChipId));
+  // requests: a normal one is let through whole, a form stops before its "/", time runs out
+  const auto pass = [](const std::string& text) { aok::RequestGuard g(0); size_t n = 0; while (n < text.size() && g.take(text[n], 1)) ++n; return n; };
+  const std::string post = "POST / HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"name\":\"multipart/x & y\"}";
+  CHECK(pass(post) == post.size());
+  CHECK(pass("POST / HTTP/1.1\r\nContent-Type: multipart/form-data") == 40);
+  aok::RequestGuard slow(1000);
+  CHECK(slow.take('G', 5999) && !slow.take('E', 6001) && slow.code() == 408);
+  aok::RequestGuard up(0);
+  up.allowUpload(3, 0);
+  CHECK(up.take('a', 9000) && up.take('b', 18000) && up.take('c', 18001) && !up.take('d', 18002) && !up.refused());
   if (failures) return 1;
-  std::printf("drift, host names, OTA variants, own ID and holds ok\n");
+  std::printf("drift, host names, OTA variants, own ID, holds, images and requests ok\n");
   return 0;
 }

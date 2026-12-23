@@ -60,7 +60,7 @@ inline uint32_t millis() { return static_cast<uint32_t>(fake::us / 1000); }
 inline uint32_t micros() { return static_cast<uint32_t>(fake::us); }
 inline void delay(uint32_t ms) { fake::hold(ms * 1000); }
 inline void delayMicroseconds(uint32_t t) { fake::hold(t); }
-inline void yield() {}
+inline void yield() { fake::us += 100; }
 inline void pinMode(int, int) {}
 inline void digitalWrite(int pin, int v) { fake::lastPin = pin; fake::level[pin] = v; }
 inline int digitalRead(int pin) { return fake::level[pin]; }

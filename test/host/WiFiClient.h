@@ -8,7 +8,9 @@ struct FakeSocket {
   size_t pos = 0;
   std::string out;
   bool open = true;
-  size_t ready() const { size_t n = 0; while (pos + n < in.size() && in[pos + n].first <= fake::us) ++n; return n; }
+  size_t ready() const {
+    return std::upper_bound(in.begin() + pos, in.end(), fake::us, [](uint64_t t, const std::pair<uint64_t, char>& b) { return t < b.first; }) - (in.begin() + pos);
+  }
 };
 
 class WiFiClient : public Client {

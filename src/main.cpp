@@ -18,9 +18,11 @@
 #include <math.h>
 #include "aok_sun.h"
 #include "aok_drift.h"
+#include "aok_firmware.h"
 #include "aok_hold.h"
 #include "aok_pairing.h"
 #include "aok_hosts.h"
+#include "aok_request.h"
 #include "aok_auth.h"
 #include "aok_variant.h"
 #include <esp_system.h>
@@ -202,7 +204,6 @@ BlindState st[kMaxBlinds];
 size_t blindCount = 0;
 
 Preferences prefs;
-WebServer web(80);
 DNSServer dns;
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
@@ -361,6 +362,80 @@ void logf(char level, const char* fmt, ...) {
 #define LOGI(...) logf('I', __VA_ARGS__)
 #define LOGW(...) logf('W', __VA_ARGS__)
 #define LOGE(...) logf('E', __VA_ARGS__)
+
+void updateMotion();
+void sendError(const String& msg, int code);
+
+// What the web server reads a request through: RequestGuard decides how much and how long.
+class GuardedClient : public WiFiClient {
+ public:
+  explicit GuardedClient(const WiFiClient& c) : WiFiClient(c), guard(millis()) { Stream::setTimeout(aok::RequestGuard::kMaxMs + 1000); }
+  int available() override {
+    const int n = WiFiClient::available();
+    // Refused: more than the web server can set aside, so it gives up at once instead of waiting 5 s.
+    if (n <= 0 && wait()) return 0;
+    if (guard.late(millis())) return INT_MAX;
+    return static_cast<int>(min<size_t>(n, guard.left()));
+  }
+  int read() override {
+    if (!guard.late(millis()) && guard.left()) {
+      const int c = WiFiClient::read();
+      if (c < 0) { if (wait()) return -1; }
+      else if (guard.take(static_cast<char>(c), millis())) return c;
+    }
+    Stream::setTimeout(0);  // nothing more is coming: don't let the web server wait for it
+    return -1;
+  }
+  aok::RequestGuard guard;
+
+ private:
+  bool wait() {  // false when there's nothing left to wait for
+    if (!connected()) guard.refuse(400, "the connection was closed");
+    if (guard.late(millis())) return false;
+    updateMotion();  // blinds still stop on time
+    delay(1);
+    return true;
+  }
+};
+
+class BridgeServer : public WebServer {
+ public:
+  using WebServer::WebServer;
+  aok::RequestGuard* guard = nullptr;  // the request being read
+
+  // The framework's handleClient(), reading through a GuardedClient.
+  void handleClient() override {
+    if (_currentStatus == HC_NONE) {
+      _currentClient = _server.available();
+      if (!_currentClient) { if (_nullDelay) delay(1); return; }
+      _currentStatus = HC_WAIT_READ;
+      _statusChange = millis();
+    }
+    if (_currentClient.connected()) {
+      if (!_currentClient.available()) {
+        if (millis() - _statusChange <= HTTP_MAX_DATA_WAIT) { yield(); return; }
+      } else {
+        GuardedClient in(_currentClient);
+        guard = &in.guard;
+        const bool complete = _parseRequest(in);
+        guard = nullptr;
+        _currentClient.setTimeout(HTTP_MAX_SEND_WAIT / 1000);
+        _contentLength = CONTENT_LENGTH_NOT_SET;
+        if (in.guard.refused()) {
+          LOGW("Web request refused: %s", in.guard.why());
+          if (_currentClient.connected()) sendError(in.guard.why(), in.guard.code());
+        } else if (complete) {
+          _handleRequest();
+        }
+      }
+    }
+    _currentClient = WiFiClient();
+    _currentStatus = HC_NONE;
+    _currentUpload.reset();
+    _currentRaw.reset();
+  }
+};
+BridgeServer web(80);
 
 // what a received frame was, including buttons the bridge doesn't act on
 const char* frameKind(const aok::Frame& f) {
@@ -2965,56 +3040,55 @@ void handleLog() {
 }
 
 bool updateAllowed = false;  // set at the start of an upload once it has passed the checks
-size_t updateSeen = 0;      // bytes of this upload received so far (Update.progress() only moves per 4 KB flash write)
+String updateError;          // why the file was turned down
+aok::ImageCheck updateImage;
 
 void handleUpdateDone() {
   if (!authed()) return;
   const bool ok = updateAllowed && !Update.hasError();
   updateAllowed = false;
-  if (ok) LOGI("Firmware updated, restarting"); else LOGE("Firmware update failed: %s", Update.errorString());
-  web.send(ok ? 200 : 500, "text/plain", ok ? "Update OK, restarting" : "Update failed");
+  if (ok) LOGI("Firmware updated, restarting"); else LOGE("Firmware update failed: %s", updateError.c_str());
+  web.send(ok ? 200 : 500, "text/plain", ok ? String("Update OK, restarting") : updateError);
   if (ok) scheduleReboot(1000);
 }
 
+void failUpdate(const String& why) {
+  updateError = why;
+  updateAllowed = false;
+  Update.abort();
+  rxStart();
+}
+
 void handleUpdateUpload() {
-  HTTPUpload& up = web.upload();
-  if (up.status == UPLOAD_FILE_START) {
-    updateAllowed = web.header("X-Bridge") == "1" && hostAllowed(web.hostHeader()) && sessionValid();
-    if (!updateAllowed) { LOGW("Refused a firmware upload: it needs an admin password and a signed-in browser on the bridge's own page"); return; }
-    LOGI("Firmware upload started: %s", up.filename.c_str());
-    updateSeen = 0;
-    rxStop();
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-      LOGE("Firmware update can't start: %s", Update.errorString());
-      updateAllowed = false;
-      rxStart();
-    }
-    return;
-  }
-  if (!updateAllowed) return;
-  if (up.status == UPLOAD_FILE_WRITE) {
-    // Only the file's first byte is checked: ESP32 app images start with 0xE9. Update.progress() can't be
-    // used for this, as it stays 0 until 4 KB are buffered, so the second 1.4 KB chunk was checked too.
-    if (updateSeen == 0 && up.currentSize && up.buf[0] != 0xE9) {
-      LOGE("That file isn't ESP32 firmware (use the .bin from the release, not the -full or -factory image)");
-      Update.abort();
-      updateAllowed = false;
-      rxStart();
+  const HTTPRaw& up = web.raw();
+  if (up.status == RAW_START) {
+    updateAllowed = false;
+    if (web.guard->refused()) return;
+    if (web.header("X-Bridge") != "1" || !hostAllowed(web.hostHeader()) || !sessionValid()) {
+      LOGW("Refused a firmware upload: it needs an admin password and a signed-in browser on the bridge's own page");
+      web.guard->refuse(401, "sign in on the bridge's own page first");
       return;
     }
-    updateSeen += up.currentSize;
-    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
-      LOGE("Firmware write failed: %s", Update.errorString());
-      Update.abort();
-      updateAllowed = false;
-      rxStart();
-    }
-  } else if (up.status == UPLOAD_FILE_END) {
-    if (!Update.end(true)) { LOGE("Firmware check failed: %s", Update.errorString()); rxStart(); }
-  } else if (up.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
-    updateAllowed = false;
-    rxStart();
+    LOGI("Firmware upload started");
+    web.guard->allowUpload(max(web.clientContentLength(), 0), millis());
+    updateImage = aok::ImageCheck();
+    updateError = "";
+    updateAllowed = true;
+    rxStop();
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) failUpdate(Update.errorString());
+    return;
+  }
+  if (!updateAllowed) return;  // the rest of the file is still read, so the browser gets to see the answer
+  updateMotion();              // blinds still stop on time
+  if (up.status == RAW_WRITE) {
+    updateImage.feed(up.buf, up.currentSize);
+    if (const char* why = updateImage.problem(false)) failUpdate(why);
+    else if (Update.write(const_cast<uint8_t*>(up.buf), up.currentSize) != up.currentSize) failUpdate(Update.errorString());
+  } else if (up.status == RAW_END) {
+    if (const char* why = updateImage.problem(true)) failUpdate(why);
+    else if (!Update.end(true)) failUpdate(Update.errorString());
+  } else {
+    failUpdate("the upload was cut off");
   }
 }
 

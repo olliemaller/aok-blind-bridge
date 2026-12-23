@@ -1370,12 +1370,12 @@ function upload(){
   sendFirmware(f);
 }
 function sendFirmware(f){
-  const x=new XMLHttpRequest(),fd=new FormData(),bar=$('fwProg');fd.append('firmware',f);
+  const x=new XMLHttpRequest(),bar=$('fwProg');
   bar.style.display='block';$('fwBtn').disabled=true;$('fwMsg').textContent='Uploading…';
   x.upload.onprogress=e=>{if(e.lengthComputable)bar.firstChild.style.width=(e.loaded/e.total*100)+'%'};
   x.onload=()=>{$('fwBtn').disabled=false;const ok=x.status==200;if(x.status==401){bar.style.display='none';$('fwMsg').textContent='';showLogin();return}$('fwMsg').textContent=ok?'Updated. The bridge is restarting; this page reloads in 15 seconds.':'Update failed: '+x.responseText;if(ok)setTimeout(()=>location.reload(),15000)};
   x.onerror=()=>{$('fwBtn').disabled=false;$('fwMsg').textContent='Upload failed: the bridge stopped responding.'};
-  x.open('POST','/update');x.setRequestHeader('X-Bridge','1');x.send(fd);
+  x.open('POST','/update');x.setRequestHeader('X-Bridge','1');x.setRequestHeader('Content-Type','application/octet-stream');x.send(f);
 }
 
 /* ---------- start ---------- */
