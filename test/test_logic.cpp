@@ -3,6 +3,7 @@
 #include <string>
 
 #include "aok_drift.h"
+#include "aok_hold.h"
 #include "aok_hosts.h"
 #include "aok_pairing.h"
 #include "aok_variant.h"
@@ -92,7 +93,15 @@ int main() {
   CHECK(aok::pickOwnId(0x3F, [](uint8_t id) { return id == 0x99 || id == 0x9A; }) == 0x9B);
   // the own prefix and codes are only taken while no motor uses them
   CHECK(aok::takeNewOwnIdentity(0) && !aok::takeNewOwnIdentity(1u << 2));
+  // held blinds: a lock and wind stop every move, an open window only closing
+  CHECK(aok::isHeld(true, false, false, false) && aok::isHeld(false, true, false, false));
+  CHECK(aok::isHeld(false, false, true, true) && !aok::isHeld(false, false, true, false) && !aok::isHeld(false, false, false, true));
+  CHECK(aok::heldPart(0b0111, 0b0010) == 0b0010);  // a held member of a group
+  CHECK(aok::heldPart(0b0111, 0b0111) == 0b0111);  // the same channels
+  CHECK(aok::heldPart(0b0011, 0b0110) == 0b0010);  // overlapping groups
+  CHECK(aok::heldPart(0b0010, 0b0111) == 0);       // one blind of a held group still moves
+  CHECK(aok::heldPart(0b0001, 0b0110) == 0);
   if (failures) return 1;
-  std::printf("drift, host names, OTA variants and own ID ok\n");
+  std::printf("drift, host names, OTA variants, own ID and holds ok\n");
   return 0;
 }

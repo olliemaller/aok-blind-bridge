@@ -18,6 +18,7 @@
 #include <math.h>
 #include "aok_sun.h"
 #include "aok_drift.h"
+#include "aok_hold.h"
 #include "aok_pairing.h"
 #include "aok_hosts.h"
 #include "aok_auth.h"
@@ -159,6 +160,7 @@ struct BlindState {
   String lastSource = "none";
   bool dirty = true;
   uint8_t partials = 0;        // runs that stopped part way since the last end stop (drift correction)
+  uint16_t left = 0;           // group: channels that aren't part of this run (held, or since sent somewhere on their own)
 };
 
 struct HeardFrame {
@@ -903,6 +905,7 @@ void beginMotion(size_t i, Motion m, int target, bool autoStop, const String& so
   s.durMs = static_cast<uint32_t>(abs(s.target - cur)) * travelMs(i, m) / 100 + cfg[i].startMs;
   if (!autoStop) s.durMs += 1500;  // endpoint runs: motor stops itself at its limit
   s.autoStop = autoStop;
+  s.left = 0;
   s.lastSource = source;
   s.dirty = true;
 }
@@ -947,24 +950,90 @@ void blindApply(size_t i, aok::Action action, const String& source, int commande
   requestPositionSave();
 }
 
+// Sends for blind i and moves the positions to match, leaving out `skip` (channels of a group that stay as they are).
+bool driveBlind(size_t i, aok::Action a, uint16_t skip, const String& source, int target, String& err) {
+  skip &= cfg[i].mask;
+  if (!skip) {
+    if (!blindSend(i, a, err)) return false;
+    blindApply(i, a, source, target);
+    return true;
+  }
+  const uint16_t rest = cfg[i].mask & ~skip;
+  if (rest) {
+    if (!sendAction(rest, a, err)) return false;
+    applyAction(rest, a, source, -1, -1);
+  }
+  applyOne(i, a, source, true, target);  // the group itself, which `rest` doesn't cover
+  requestPositionSave();
+  return true;
+}
+
 // Blinds that can stop part way: A-OK needs the learned Stop button; Somfy uses My.
 bool canStop(size_t i) { return cfg[i].somfy || remote.have[2]; }
 
-bool groupPosition(size_t g, int& pos, Motion& motion);
-bool stopBlind(size_t i, const String& source, String& err);
+bool groupPosition(size_t g, int& pos, Motion& motion, uint16_t skip = 0);
+bool stopBlind(size_t i, const String& source, String& err, uint16_t skip = 0);
 
+// Why blind i mustn't move, or nullptr. The wind alarm itself gets past everything.
+const char* holdReason(size_t i, Motion m, const String& source) {
+  if (source == "wind" || !aok::isHeld(st[i].locked, st[i].windLocked, st[i].interlock, m == Motion::Closing)) return nullptr;
+  return st[i].windLocked ? "retracted for wind: it moves again when the wind drops"
+       : st[i].locked ? "locked: unlock it first" : "the window or door is open: it won't close until it's shut";
+}
+
+// The channels a frame has to leave out because a blind on them is held; `names` gets which and why.
+// `all`: the frame is for every blind, so any held blind counts (see heldPart for the usual rule).
+uint16_t heldChannels(uint16_t frame, aok::Action rf, const String& source, String* names = nullptr, bool all = false) {
+  uint16_t held = 0;
+  for (size_t j = 0; j < blindCount; ++j) {
+    if (cfg[j].somfy || !holdReason(j, motionFor(j, rf), source)) continue;
+    const uint16_t part = all ? frame & cfg[j].mask : aok::heldPart(frame, cfg[j].mask);
+    if (part && names) *names += (names->length() ? ", " : "") + cfg[j].name + (st[j].windLocked ? " (wind)" : st[j].locked ? " (locked)" : " (window open)");
+    held |= part;
+  }
+  return held;
+}
+
+// Moving to `target` would close a blind whose window is open.
+bool windowBlocks(size_t i, int target, const String& source, String& err) {
+  const int now = estimate(i);
+  const char* why = now < 0 || target < now ? holdReason(i, Motion::Closing, source) : nullptr;
+  if (why) err = why;
+  return why;
+}
+
+// Stop also drops the moves that were waiting on these channels: a reversal in its pause, the second
+// leg of a two-part move, and a hand remote press the repeater hasn't sent on yet.
+void cancelQueued(uint16_t mask) {
+  for (size_t i = 0; i < blindCount; ++i) if (cfg[i].mask & mask) st[i].pending = st[i].after = -1;
+  const aok::Frame f = aok::splitPayload(repeatPayload);
+  if (repeatPayload && f.action != aok::Action::Stop && (f.mask & mask)) repeatPayload = 0;
+}
+
+// On success `err` can still hold a note: the blinds of a group that were left out.
 bool moveTo(size_t i, int target, const String& source, String& err) {
   target = clampPos(target);
-  if (st[i].interlock && source != "wind") {
-    const int now = estimate(i);
-    if (now < 0 || target < now) { err = "the window or door is open: it won't close until it's shut"; return false; }
-  }
-  int gp; Motion gm;
-  if (isGroup(i) && groupPosition(i, gp, gm) && gm == Motion::Stopped && st[i].motion == Motion::Stopped) {
-    st[i].position = st[i].startPos = gp;  // a group starts from where its members actually are
-  }
+  // checked here as well as in handleBlindCommand, for moves that waited while something changed
+  if (const char* why = holdReason(i, Motion::Stopped, source)) { err = why; return false; }
+  if (windowBlocks(i, target, source, err)) return false;
+  // A group moves the members that are free to and leaves the held ones out, position included.
+  uint16_t hold = heldChannels(cfg[i].mask, aok::Action::Unknown, source);
+  const auto startFromMembers = [&] {  // a group starts from where its members actually are
+    int gp; Motion gm;
+    if (isGroup(i) && st[i].motion == Motion::Stopped && groupPosition(i, gp, gm, hold) && gm == Motion::Stopped) st[i].position = st[i].startPos = gp;
+  };
+  startFromMembers();
   int cur = estimate(i);
+  const auto direction = [&] { return (cur < 0 ? target >= 50 : target > cur) ? Motion::Opening : Motion::Closing; };
+  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source);
+  startFromMembers();
+  cur = estimate(i);
+  if (cfg[i].mask && !(cfg[i].mask & ~hold)) { err = "every blind in it is locked or held"; return false; }
   st[i].after = -1;
+  st[i].pending = -1;  // this move replaces one that was waiting
+  String names;
+  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source, &names);
+  if (hold) err = "left out: " + names;
   if (cur < 0 && target > 0 && target < 100) {
     // Position unknown: run to the nearer end first (a reference run), then on to the target.
     if (!canStop(i)) { err = "learn the Stop button first"; return false; }
@@ -979,14 +1048,13 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
     const Motion want = target > cur ? Motion::Opening : Motion::Closing;
     if (want != st[i].motion) {
       // Reversing a running tubular motor in one step strains it: stop, pause, then go.
-      if (!stopBlind(i, source, err)) return false;
+      if (!stopBlind(i, source, err, st[i].left | hold)) return false;
       st[i].pending = target;
       st[i].pendingAtMs = millis() + kReversePauseMs;
       st[i].lastSource = source;
       return true;
     }
   }
-  st[i].pending = -1;
   // Drift correction: after enough part-way runs, re-sync at an end stop (see aok_drift.h).
   const aok::Resync plan = aok::resyncPlan(st[i].partials, net.resyncEvery, target, net.resyncThrough);
   if (plan == aok::Resync::ViaEnd && cur >= 0 && st[i].motion == Motion::Stopped && !st[i].interlock && canStop(i)) {
@@ -1001,8 +1069,12 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
   if (cur < 0) cur = target == 100 ? 0 : 100;
   const Motion m = target > cur ? Motion::Opening : Motion::Closing;
   if (target > 0 && target < 100 && !canStop(i)) { err = "learn the Stop button first"; return false; }
-  if (!blindSend(i, rfFor(i, m), err)) return false;
-  blindApply(i, rfFor(i, m), source, target);
+  if (hold) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
+  if (!driveBlind(i, rfFor(i, m), hold, source, target, err)) return false;
+  st[i].left = hold;
+  // This blind now goes its own way, so a group run it was part of mustn't stop it later.
+  const uint16_t sent = cfg[i].mask & ~hold;
+  for (size_t g = 0; g < blindCount; ++g) if (g != i && st[g].motion != Motion::Stopped && isGroup(g) && !inMask(g, sent)) st[g].left |= sent & cfg[g].mask;
   if (plan == aok::Resync::AtEnd && !st[i].autoStop) {
     // The estimate may be off, so give the motor the whole travel time to reach its limit
     // before the position counts as the end (and before any move that follows).
@@ -1012,7 +1084,7 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
   return true;
 }
 
-bool stopBlind(size_t i, const String& source, String& err) {
+bool stopBlind(size_t i, const String& source, String& err, uint16_t skip) {
   st[i].pending = -1;
   st[i].after = -1;
   if (cfg[i].somfy && st[i].motion == Motion::Stopped) {
@@ -1020,14 +1092,13 @@ bool stopBlind(size_t i, const String& source, String& err) {
     haltMotion(i, source);
     return true;
   }
-  if (!blindSend(i, aok::Action::Stop, err)) return false;
-  blindApply(i, aok::Action::Stop, source, -1);
-  return true;
+  return driveBlind(i, aok::Action::Stop, skip, source, -1, err);
 }
 
 // Somfy "My" position: the motor goes there by itself when it's stopped and gets My.
 bool somfyFavourite(size_t i, const String& source, String& err) {
   if (st[i].motion != Motion::Stopped) return moveTo(i, cfg[i].favourite, source, err);
+  if (windowBlocks(i, cfg[i].favourite, source, err)) return false;
   if (!sendSomfy(i, somfy::Command::My, 4, err)) return false;
   int cur = estimate(i);
   if (cur == cfg[i].favourite) return true;
@@ -1039,11 +1110,11 @@ bool somfyFavourite(size_t i, const String& source, String& err) {
 }
 
 // members of a group = other blinds whose channels are a subset of the group's channels
-bool groupPosition(size_t g, int& pos, Motion& motion) {
+bool groupPosition(size_t g, int& pos, Motion& motion, uint16_t skip) {
   int sum = 0, count = 0;
   bool opening = false, closing = false;
   for (size_t j = 0; j < blindCount; ++j) {
-    if (j == g || !inMask(j, cfg[g].mask) || cfg[j].mask == cfg[g].mask) continue;
+    if (j == g || !inMask(j, cfg[g].mask) || cfg[j].mask == cfg[g].mask || (cfg[j].mask & skip)) continue;
     const int p = estimate(j);
     if (p < 0) return false;
     sum += p; count++;
@@ -1338,28 +1409,29 @@ bool allBlinds(String cmd, const String& source, String& err) {
   uint16_t normal = 0, reversed = 0;
   for (size_t i = 0; i < blindCount; ++i) (cfg[i].invert ? reversed : normal) |= cfg[i].mask;
   reversed &= ~normal;
+  const aok::Action flip = a == aok::Action::Open ? aok::Action::Close : a == aok::Action::Close ? aok::Action::Open : a;
+  if (a == aok::Action::Stop) cancelQueued(normal | reversed);
   // Locked blinds, awnings held for wind and (when closing) blinds with the window open sit this one out.
-  uint16_t held = 0;
-  if (a != aok::Action::Stop)
-    for (size_t i = 0; i < blindCount; ++i)
-      if ((st[i].locked && source != "wind") || st[i].windLocked || (a == aok::Action::Close && st[i].interlock)) held |= cfg[i].mask;
-  normal &= ~held; reversed &= ~held;
-  if (held) LOGI("All blinds: leaving out channel %s (locked, wind or window open)", maskText(held).c_str());
+  String names;
+  if (a != aok::Action::Stop) {
+    const uint16_t held = heldChannels(normal, a, source, &names, true) | heldChannels(reversed, flip, source, &names, true);
+    normal &= ~held; reversed &= ~held;
+  }
   // Somfy motors each get their own frame
-  bool somfyMoved = false, somfyHeld = false;
+  bool somfyMoved = false;
   for (size_t i = 0; i < blindCount; ++i) {
     if (!cfg[i].somfy) continue;
-    if (a != aok::Action::Stop && ((st[i].locked && source != "wind") || st[i].windLocked || (a == aok::Action::Close && st[i].interlock))) { somfyHeld = true; continue; }
+    if (a != aok::Action::Stop && holdReason(i, a == aok::Action::Close ? Motion::Closing : Motion::Opening, source)) { names += (names.length() ? ", " : "") + cfg[i].name; continue; }
     String e;
     const bool ok = a == aok::Action::Stop ? stopBlind(i, source, e) : moveTo(i, a == aok::Action::Open ? 100 : 0, source, e);
     if (ok) somfyMoved = true; else LOGW("%s: %s", cfg[i].name.c_str(), e.c_str());
   }
+  if (names.length()) { err = "left out: " + names; LOGW("All blinds: %s", err.c_str()); }
   if (!normal && !reversed) {
     if (somfyMoved) { LOGI("All blinds: %s (%s)", cmd.c_str(), source.c_str()); return true; }
-    err = (held || somfyHeld) ? "every blind is locked or held" : "no blinds set up";
+    err = names.length() ? "every blind is locked or held" : "no blinds set up";
     return false;
   }
-  const aok::Action flip = a == aok::Action::Open ? aok::Action::Close : a == aok::Action::Close ? aok::Action::Open : a;
   if (normal) { if (!sendAction(normal, a, err)) return false; applyAction(normal, a, source, -1, -1); }
   if (reversed) { if (!sendAction(reversed, flip, err)) return false; applyAction(reversed, flip, source, -1, -1); }
   LOGI("All blinds: %s (%s)", cmd.c_str(), source.c_str());
@@ -1453,8 +1525,7 @@ bool handleBlindCommand(size_t i, String cmd, const String& source, String& err)
   cmd.toUpperCase();
   if (cmd == "LOCK" || cmd == "UNLOCK") { setLock(i, cmd == "LOCK"); return true; }
   const bool moving = cmd != "STOP" && cmd != "SYNC_OPEN" && cmd != "SYNC_CLOSE";
-  if (moving && st[i].windLocked && source != "wind") { err = "retracted for wind: it moves again when the wind drops"; return false; }
-  if (moving && st[i].locked && source != "wind") { err = "locked: unlock it first"; return false; }
+  if (const char* why = moving ? holdReason(i, Motion::Stopped, source) : nullptr) { err = why; return false; }
   if (cmd == "TILT") {
     // Turn the slats: a short run in the right direction, timed from tilt_ms, then Stop.
     if (!cfg[i].tiltMs) { err = "this blind has no tilt time set"; return false; }
@@ -1478,7 +1549,7 @@ bool handleBlindCommand(size_t i, String cmd, const String& source, String& err)
   }
   if (cmd == "OPEN") return moveTo(i, 100, source, err);
   if (cmd == "CLOSE") return moveTo(i, 0, source, err);
-  if (cmd == "STOP") return stopBlind(i, source, err);
+  if (cmd == "STOP") { cancelQueued(cfg[i].mask); return stopBlind(i, source, err); }
   if (cmd == "FAVOURITE" || cmd == "FAVORITE") {
     if (cfg[i].favourite < 0) { err = "no favourite position set"; return false; }
     if (cfg[i].somfy) return somfyFavourite(i, source, err);
@@ -1529,8 +1600,7 @@ void updateMotion() {
     const int goal = s.target;
     if (s.autoStop) {
       String err;
-      if (blindSend(i, aok::Action::Stop, err)) {
-        blindApply(i, aok::Action::Stop, s.lastSource, -1);
+      if (driveBlind(i, aok::Action::Stop, s.left, s.lastSource, -1, err)) {
         s.position = s.startPos = s.target = goal;
       } else {
         haltMotion(i, "auto_stop_failed");  // keep the time-based estimate
@@ -1619,10 +1689,13 @@ bool channelCommand(const String& payload, const String& source, String& err) {
   const aok::Action a = cmd == "OPEN" || cmd == "UP" ? aok::Action::Open : cmd == "CLOSE" || cmd == "DOWN" ? aok::Action::Close
                        : cmd == "STOP" ? aok::Action::Stop : aok::Action::Unknown;
   if (a == aok::Action::Unknown) { err = "command must be OPEN, CLOSE or STOP"; return false; }
-  for (size_t i = 0; i < blindCount; ++i)
-    if (inMask(i, mask) && a != aok::Action::Stop && (st[i].locked || st[i].windLocked)) {
-      err = cfg[i].name + " is locked"; return false;
-    }
+  if (a == aok::Action::Stop) cancelQueued(mask);
+  else {
+    String names;
+    mask &= ~heldChannels(mask, a, source, &names);
+    if (names.length()) { err = "left out: " + names; LOGW("Channels %s: %s", chans.c_str(), err.c_str()); }
+    if (!mask) { err = "locked or held: " + names; return false; }
+  }
   if (!sendAction(mask, a, err)) return false;
   applyAction(mask, a, source, -1, -1);
   return true;
@@ -1885,6 +1958,7 @@ void onPayload(uint64_t payload) {
     publishJson(topic("remote/event"), d, false);
     mqtt.publish(topic("diag/last_remote").c_str(), lastEventText.c_str(), true);
   }
+  if (f.action == aok::Action::Stop) cancelQueued(f.mask);
   if (remote.listen) applyAction(f.mask, f.action, "hand_remote", -1, -1);
 }
 
@@ -1949,10 +2023,10 @@ void onSomfy(const uint8_t raw[7]) {
     publishJson(topic("remote/event"), d, false);
     mqtt.publish(topic("diag/last_remote").c_str(), lastEventText.c_str(), true);
   }
-  if (!remote.listen) return;
   for (size_t i = 0; i < blindCount; ++i) {
     if (!cfg[i].somfy || !somfyFollows(i, sf.address)) continue;
     st[i].pending = -1; st[i].after = -1;
+    if (!remote.listen) continue;
     switch (sf.command) {
       case somfy::Command::Up: applyOne(i, cfg[i].invert ? aok::Action::Close : aok::Action::Open, "hand_remote", false, -1); break;
       case somfy::Command::Down: applyOne(i, cfg[i].invert ? aok::Action::Open : aok::Action::Close, "hand_remote", false, -1); break;
@@ -2158,7 +2232,7 @@ void sendError(const String& msg, int code = 400) {
   JsonDocument d; d["ok"] = false; d["error"] = msg; sendJson(d, code);
 }
 
-void sendOk() { JsonDocument d; d["ok"] = true; sendJson(d); }
+void sendOk(const String& note = "") { JsonDocument d; d["ok"] = true; if (note.length()) d["note"] = note; sendJson(d); }
 
 bool bodyJson(JsonDocument& d) {
   if (!web.hasArg("plain") || deserializeJson(d, web.arg("plain"))) { sendError("invalid JSON body"); return false; }
@@ -2427,27 +2501,24 @@ void handleCommandPost() {
   if (String(d["id"] | "") == "all") {
     String err;
     if (!allBlinds(d["cmd"].as<String>(), "web", err)) { sendError(err); return; }
-    sendOk(); return;
+    sendOk(err); return;
   }
   const int i = findBlind(d["id"] | "");
   if (i < 0) { sendError("unknown blind"); return; }
   String err;
   LOGI("Web page: %s → %s", cfg[i].name.c_str(), d["cmd"].as<String>().c_str());
   if (!handleBlindCommand(i, d["cmd"].as<String>(), "web", err)) { LOGW("%s: %s", cfg[i].name.c_str(), err.c_str()); sendError(err); return; }
-  sendOk();
+  sendOk(err);
 }
 
 void handleTestPost() {  // send a raw action on any channel(s): handy before blinds are set up
   if (!authed()) return;
   JsonDocument d; if (!bodyJson(d)) return;
-  const uint16_t mask = parseChannels(d["channels"] | "");
-  const String a = d["action"] | "";
-  const aok::Action act = a == "open" ? aok::Action::Open : a == "close" ? aok::Action::Close : a == "stop" ? aok::Action::Stop : aok::Action::Unknown;
+  const String channels = d["channels"] | "";
+  if (!parseChannels(channels)) { sendError("choose a channel"); return; }
   String err;
-  if (!mask) { sendError("choose a channel"); return; }
-  if (!sendAction(mask, act, err)) { sendError(err); return; }
-  applyAction(mask, act, "test", -1, -1);
-  sendOk();
+  if (!channelCommand(channels + ":" + (d["action"] | ""), "test", err)) { sendError(err); return; }
+  sendOk(err);
 }
 
 void handleCalibratePost() {
@@ -2459,6 +2530,9 @@ void handleCalibratePost() {
     const int i = findBlind(d["id"] | "");
     if (i < 0) { sendError("unknown blind"); return; }
     calMotion = action == "start_open" ? Motion::Opening : Motion::Closing;
+    if (const char* why = holdReason(i, calMotion, "web")) { sendError(why); return; }
+    String names;
+    if (heldChannels(cfg[i].mask, rfFor(i, calMotion), "web", &names)) { sendError("locked or held: " + names); return; }
     if (!blindSend(i, rfFor(i, calMotion), err)) { sendError(err); return; }
     calIndex = i;
     calStartMs = millis();
