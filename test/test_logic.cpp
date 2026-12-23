@@ -98,6 +98,7 @@ int main() {
   CHECK(aok::takeNewOwnIdentity(0) && !aok::takeNewOwnIdentity(1u << 2));
   // held blinds: a lock and wind stop every move, an open window only closing
   CHECK(aok::isHeld(true, false, false, false) && aok::isHeld(false, true, false, false));
+  CHECK(!aok::isHeld(false, true, false, true) && !aok::isHeld(true, true, true, true) && aok::isHeld(false, true, false, true, true));
   CHECK(aok::isHeld(false, false, true, true) && !aok::isHeld(false, false, true, false) && !aok::isHeld(false, false, false, true));
   CHECK(aok::heldPart(0b0111, 0b0010) == 0b0010);  // a held member of a group
   CHECK(aok::heldPart(0b0111, 0b0111) == 0b0111);  // the same channels

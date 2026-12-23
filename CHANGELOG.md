@@ -3,7 +3,11 @@
 ## [1.12.0] - Unreleased
 
 ### Fixed
-- **Stop also cancels moves that were waiting.** Turning a blind round sends Stop, waits 0.7 s, then sends the other direction, and a move to a position from an unknown one goes to an end first. *Stop* for all blinds, for a group, for channels, or on the hand remote stopped the motor but left that second move waiting, so the blind set off again by itself. Any Stop now drops the waiting moves of every blind and group it reaches, and a hand remote press the repeater hasn't passed on yet. Stopping one blind of a group cancels the group's waiting move.
+- **Stop also cancels moves that were waiting.** Turning a blind round sends Stop, waits 0.7 s, then sends the other direction, and a move to a position from an unknown one goes to an end first. *Stop* for all blinds, for a group, for channels, or on the hand remote stopped the motor but left that second move waiting, so the blind set off again by itself. Any Stop now drops the waiting moves of every blind and group it reaches (except an awning's way in for wind, see below), and a hand remote press the repeater hasn't passed on yet. Stopping one blind of a group cancels the group's waiting move.
+- **A newer move replaces one that was waiting.** *Close* for all blinds, a group or channels, or on the hand remote, right after turning a blind round closed it and then sent it off to the older target. The same goes for a press the repeater hasn't passed on yet.
+- **Turning a blind round to a part-way position gets it there.** The timed Stop went out right after the new move started, so the blind moved for about half a second and the bridge showed it at the target.
+- **An awning always comes in for wind.** A group's timed Stop, a Stop for more than the awning itself, or a press on the hand remote during the 0.7 s before it turns round could leave it out. While the wind alarm is on it can now also be closed by hand, all the way, even when it's locked. Every other move is still refused.
+- A blind that's locked while its group is moving stops at the group's next command or timed Stop.
 - **Groups respect each blind's own lock, open window and wind alarm.** A group only looked at its own, so closing a group closed a locked blind in it, or one over an open window, and could send out an awning that was in for wind. The group now moves its other blinds, leaves the held ones out, and says which: in the page, in the log, and as `note` in the API's answer. It answers with an error only when every blind in it is held. Scenes, schedules, *All blinds*, `channels/set`, the channel test and calibration follow the same rule. Stop still goes to every blind.
 - A blind that starts a move of its own while its group is moving, such as an awning coming in for wind, isn't stopped by the group's timed Stop any more.
 - A move that was waiting checks the lock, window and wind again before it starts.
@@ -11,10 +15,10 @@
 - Blinds or schedules too large to store are refused with a message. Before, they seemed to save and were gone after the next restart.
 
 ### Security
-- **A web request can't use up the memory or hold up the bridge.** Requests are limited to 24 KB and 5 s, before the password check as well, and blinds still stop on time while one is coming in. Before, anyone on the network could restart or block the bridge without a password.
+- **A web request can't use up the memory or hold up the bridge.** Requests are limited to 24 KB and 5 s, before the password check as well, and blinds still stop on time while one is coming in. After refusing one, the bridge reads on for up to a second, so the browser gets to see why. Before, anyone on the network could restart or block the bridge without a password.
 - **The remote's codes aren't shown before there's an admin password.** The status, the settings and the log gave them to anyone on the network, and with them any transmitter can move the blinds.
 - **A new MQTT broker address needs the password again.** The saved password was sent to whatever address was entered, also by *Test connection* and after restoring a backup.
-- **Backups are checked before anything is restored:** GPIOs, frequency, codes, times, lengths and counts. A file that can't work is refused with the reason and changes nothing, where it could leave the bridge restarting over and over. The wiring form has the same GPIO checks.
+- **Backups are checked before anything is restored:** GPIOs, frequency, codes, times, sizes and counts. A file that can't work is refused with the reason and changes nothing, where it could leave the bridge restarting over and over. The settings, blinds, remote and wiring are checked the same way when they're saved.
 - **Firmware files are checked for this chip, this project and this board** before the bridge switches to them, and the page says what's wrong. Releases from before 1.12.0 can still go back on. Files aren't signed: this stops the wrong file, not a forged one.
 - The page shows a broker's name and a schedule's action as text. A made-up name on the network, or a prepared backup, could run a script in the page.
 

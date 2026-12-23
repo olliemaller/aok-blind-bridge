@@ -159,6 +159,7 @@ struct BlindState {
   bool windLocked = false;     // an awning retracted for wind: locked until the wind drops
   int pending = -1;            // reverse requested while moving: go here once the motor has stopped
   uint32_t pendingAtMs = 0;
+  String queuedSource;         // who asked for `after` or `pending`; lastSource changes with every frame in between
   uint32_t lastPublishMs = 0;
   String lastSource = "none";
   bool dirty = true;
@@ -425,6 +426,11 @@ class BridgeServer : public WebServer {
         if (in.guard.refused()) {
           LOGW("Web request refused: %s", in.guard.why());
           if (_currentClient.connected()) sendError(in.guard.why(), in.guard.code());
+          // Closing with unread data resets the connection, and the browser may never see that answer.
+          uint8_t rest[256];
+          for (uint32_t began = millis(), last = began; millis() - began < 1000 && millis() - last < 100 && _currentClient.connected(); updateMotion()) {
+            if (_currentClient.available() && _currentClient.read(rest, sizeof(rest)) > 0) last = millis(); else delay(1);
+          }
         } else if (complete) {
           _handleRequest();
         }
@@ -699,7 +705,7 @@ bool blindsFromJson(JsonArrayConst arr, String& err, bool checkOnly = false) {
       b.presetPos[k++] = pos;
     }
     b.favourite = o["favourite"] | -1;
-    if (b.favourite > 100) b.favourite = 100;
+    b.favourite = constrain(b.favourite, -1, 100);
     b.deviceClass = o["device_class"] | "shade";
     b.room = o["room"] | "";
     b.room.trim();
@@ -1019,7 +1025,19 @@ void applyOne(size_t j, aok::Action action, const String& source, bool commander
     beginMotion(j, m, m == Motion::Opening ? 100 : 0, false, source);
 }
 
+// A new move on these channels replaces what was waiting there, except an awning's way in for wind.
+// A group run or waiting group move they were part of goes on without them.
+void replaceQueued(uint16_t mask, const String& source) {
+  for (size_t j = 0; j < blindCount; ++j) {
+    BlindState& s = st[j];
+    if (inMask(j, mask)) { if (s.queuedSource != "wind") s.pending = s.after = -1; }
+    else if (isGroup(j) && (s.motion != Motion::Stopped || s.pending >= 0)) s.left |= mask & cfg[j].mask;
+  }
+  if (source != "hand_remote" && (aok::splitPayload(repeatPayload).mask & mask)) repeatPayload = 0;
+}
+
 void applyAction(uint16_t mask, aok::Action action, const String& source, int commander, int commanderTarget) {
+  if (action != aok::Action::Stop) replaceQueued(mask, source);
   for (size_t j = 0; j < blindCount; ++j) {
     if (!inMask(j, mask)) continue;
     applyOne(j, action, source, static_cast<int>(j) == commander, commanderTarget);
@@ -1060,18 +1078,18 @@ bool groupPosition(size_t g, int& pos, Motion& motion, uint16_t skip = 0);
 bool stopBlind(size_t i, const String& source, String& err, uint16_t skip = 0);
 
 // Why blind i mustn't move, or nullptr. The wind alarm itself gets past everything.
-const char* holdReason(size_t i, Motion m, const String& source) {
-  if (source == "wind" || !aok::isHeld(st[i].locked, st[i].windLocked, st[i].interlock, m == Motion::Closing)) return nullptr;
-  return st[i].windLocked ? "retracted for wind: it moves again when the wind drops"
+const char* holdReason(size_t i, Motion m, const String& source, bool partWay = false) {
+  if (source == "wind" || !aok::isHeld(st[i].locked, st[i].windLocked, st[i].interlock, m == Motion::Closing, partWay)) return nullptr;
+  return st[i].windLocked ? "retracted for wind: it only closes, all the way, until the wind drops"
        : st[i].locked ? "locked: unlock it first" : "the window or door is open: it won't close until it's shut";
 }
 
 // The channels a frame has to leave out because a blind on them is held; `names` gets which and why.
 // `all`: the frame is for every blind, so any held blind counts (see heldPart for the usual rule).
-uint16_t heldChannels(uint16_t frame, aok::Action rf, const String& source, String* names = nullptr, bool all = false) {
+uint16_t heldChannels(uint16_t frame, aok::Action rf, const String& source, String* names = nullptr, bool all = false, bool partWay = false) {
   uint16_t held = 0;
   for (size_t j = 0; j < blindCount; ++j) {
-    if (cfg[j].somfy || !holdReason(j, motionFor(j, rf), source)) continue;
+    if (cfg[j].somfy || !holdReason(j, motionFor(j, rf), source, partWay)) continue;
     const uint16_t part = all ? frame & cfg[j].mask : aok::heldPart(frame, cfg[j].mask);
     if (part && names) *names += (names->length() ? ", " : "") + cfg[j].name + (st[j].windLocked ? " (wind)" : st[j].locked ? " (locked)" : " (window open)");
     held |= part;
@@ -1088,21 +1106,32 @@ bool windowBlocks(size_t i, int target, const String& source, String& err) {
 }
 
 // Stop also drops the moves that were waiting on these channels: a reversal in its pause, the second
-// leg of a two-part move, and a hand remote press the repeater hasn't sent on yet.
+// leg of a two-part move, and a hand remote press the repeater hasn't sent on yet. An awning waiting to
+// come in for wind still does, unless the Stop is for that awning itself (stopBlind).
 void cancelQueued(uint16_t mask) {
-  for (size_t i = 0; i < blindCount; ++i) if (cfg[i].mask & mask) st[i].pending = st[i].after = -1;
+  for (size_t i = 0; i < blindCount; ++i) if ((cfg[i].mask & mask) && st[i].queuedSource != "wind") st[i].pending = st[i].after = -1;
   const aok::Frame f = aok::splitPayload(repeatPayload);
   if (repeatPayload && f.action != aok::Action::Stop && (f.mask & mask)) repeatPayload = 0;
 }
 
+// The channels among `mask` whose blind is moving; `in`: only awnings on their way in for wind.
+uint16_t movingChannels(uint16_t mask, bool in) {
+  uint16_t moving = 0;
+  for (size_t j = 0; j < blindCount; ++j)
+    if (inMask(j, mask) && (in ? st[j].windLocked && st[j].motion == Motion::Closing : st[j].motion != Motion::Stopped)) moving |= cfg[j].mask;
+  return moving;
+}
+
 // On success `err` can still hold a note: the blinds of a group that were left out.
-bool moveTo(size_t i, int target, const String& source, String& err) {
+// `skip`: channels of a group that have since had a move of their own.
+bool moveTo(size_t i, int target, const String& source, String& err, uint16_t skip = 0) {
   target = clampPos(target);
-  // checked here as well as in handleBlindCommand, for moves that waited while something changed
-  if (const char* why = holdReason(i, Motion::Stopped, source)) { err = why; return false; }
+  // Checked here as well as in handleBlindCommand, for moves that waited while something changed.
+  // The wind lets an awning close, but only all the way.
+  if (const char* why = holdReason(i, st[i].windLocked && !target ? Motion::Closing : Motion::Stopped, source)) { err = why; return false; }
   if (windowBlocks(i, target, source, err)) return false;
   // A group moves the members that are free to and leaves the held ones out, position included.
-  uint16_t hold = heldChannels(cfg[i].mask, aok::Action::Unknown, source);
+  uint16_t hold = skip | heldChannels(cfg[i].mask, target ? aok::Action::Unknown : rfFor(i, Motion::Closing), source);
   const auto startFromMembers = [&] {  // a group starts from where its members actually are
     int gp; Motion gm;
     if (isGroup(i) && st[i].motion == Motion::Stopped && groupPosition(i, gp, gm, hold) && gm == Motion::Stopped) st[i].position = st[i].startPos = gp;
@@ -1110,21 +1139,22 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
   startFromMembers();
   int cur = estimate(i);
   const auto direction = [&] { return (cur < 0 ? target >= 50 : target > cur) ? Motion::Opening : Motion::Closing; };
-  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source);
+  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source, nullptr, false, target > 0);
   startFromMembers();
   cur = estimate(i);
   if (cfg[i].mask && !(cfg[i].mask & ~hold)) { err = "every blind in it is locked or held"; return false; }
   st[i].after = -1;
   st[i].pending = -1;  // this move replaces one that was waiting
   String names;
-  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source, &names);
-  if (hold) err = "left out: " + names;
+  hold |= heldChannels(cfg[i].mask, rfFor(i, direction()), source, &names, false, target > 0);
+  if (names.length()) err = "left out: " + names;
   if (cur < 0 && target > 0 && target < 100) {
     // Position unknown: run to the nearer end first (a reference run), then on to the target.
     if (!canStop(i)) { err = "learn the Stop button first"; return false; }
     const int end = target >= 50 ? 100 : 0;
-    if (!moveTo(i, end, source, err)) return false;
+    if (!moveTo(i, end, source, err, skip)) return false;
     st[i].after = target;
+    st[i].queuedSource = source;
     LOGI("%s: position unknown, running to %s first", cfg[i].name.c_str(), end ? "open" : "closed");
     return true;
   }
@@ -1133,10 +1163,14 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
     const Motion want = target > cur ? Motion::Opening : Motion::Closing;
     if (want != st[i].motion) {
       // Reversing a running tubular motor in one step strains it: stop, pause, then go.
-      if (!stopBlind(i, source, err, st[i].left | hold)) return false;
+      // Everything on this run stops, held since or not; what went its own way, or is coming in for wind, doesn't.
+      const uint16_t own = st[i].left | movingChannels(cfg[i].mask, true);
+      if (!stopBlind(i, source, err, own)) return false;
+      replaceQueued(cfg[i].mask, source);
       st[i].pending = target;
       st[i].pendingAtMs = millis() + kReversePauseMs;
-      st[i].lastSource = source;
+      st[i].queuedSource = source;
+      st[i].left = 0;
       return true;
     }
   }
@@ -1145,8 +1179,9 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
   if (plan == aok::Resync::ViaEnd && cur >= 0 && st[i].motion == Motion::Stopped && !st[i].interlock && canStop(i)) {
     const int end = aok::resyncEnd(cur, target);
     if (cur != end) {
-      if (!moveTo(i, end, source, err)) return false;
+      if (!moveTo(i, end, source, err, skip)) return false;
       st[i].after = target;
+      st[i].queuedSource = source;
       LOGI("%s: %u part-way moves, re-syncing at %s on the way", cfg[i].name.c_str(), static_cast<unsigned>(st[i].partials), end ? "open" : "closed");
       return true;
     }
@@ -1155,11 +1190,12 @@ bool moveTo(size_t i, int target, const String& source, String& err) {
   const Motion m = target > cur ? Motion::Opening : Motion::Closing;
   if (target > 0 && target < 100 && !canStop(i)) { err = "learn the Stop button first"; return false; }
   if (hold) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
+  // Held since this group's run began: the new run won't stop them any more, so they stop here.
+  const uint16_t stray = st[i].motion == Motion::Stopped ? 0 : movingChannels(hold & ~st[i].left & ~movingChannels(hold, true), false);
+  if (String e; stray && !sendAction(stray, aok::Action::Stop, e)) LOGW("%s: %s", cfg[i].name.c_str(), e.c_str());
+  else if (stray) applyAction(stray, aok::Action::Stop, source, -1, -1);
   if (!driveBlind(i, rfFor(i, m), hold, source, target, err)) return false;
   st[i].left = hold;
-  // This blind now goes its own way, so a group run it was part of mustn't stop it later.
-  const uint16_t sent = cfg[i].mask & ~hold;
-  for (size_t g = 0; g < blindCount; ++g) if (g != i && st[g].motion != Motion::Stopped && isGroup(g) && !inMask(g, sent)) st[g].left |= sent & cfg[g].mask;
   if (plan == aok::Resync::AtEnd && !st[i].autoStop) {
     // The estimate may be off, so give the motor the whole travel time to reach its limit
     // before the position counts as the end (and before any move that follows).
@@ -1507,6 +1543,8 @@ bool allBlinds(String cmd, const String& source, String& err) {
   for (size_t i = 0; i < blindCount; ++i) {
     if (!cfg[i].somfy) continue;
     if (a != aok::Action::Stop && holdReason(i, a == aok::Action::Close ? Motion::Closing : Motion::Opening, source)) { names += (names.length() ? ", " : "") + cfg[i].name; continue; }
+    // its motor is already stopped, waiting to come in for wind
+    if (a == aok::Action::Stop && st[i].motion == Motion::Stopped && st[i].pending >= 0 && st[i].queuedSource == "wind") continue;
     String e;
     const bool ok = a == aok::Action::Stop ? stopBlind(i, source, e) : moveTo(i, a == aok::Action::Open ? 100 : 0, source, e);
     if (ok) somfyMoved = true; else LOGW("%s: %s", cfg[i].name.c_str(), e.c_str());
@@ -1608,8 +1646,9 @@ bool handleBlindCommand(size_t i, String cmd, const String& source, String& err)
   if (cmd.indexOf(':') > 0) { arg = cmd.substring(cmd.indexOf(':') + 1); arg.trim(); cmd = cmd.substring(0, cmd.indexOf(':')); }
   cmd.toUpperCase();
   if (cmd == "LOCK" || cmd == "UNLOCK") { setLock(i, cmd == "LOCK"); return true; }
-  const bool moving = cmd != "STOP" && cmd != "SYNC_OPEN" && cmd != "SYNC_CLOSE";
-  if (const char* why = moving ? holdReason(i, Motion::Stopped, source) : nullptr) { err = why; return false; }
+  const bool moving = cmd != "STOP" && cmd != "SYNC_OPEN" && cmd != "SYNC_CLOSE" && cmd != "PRESET";  // a preset comes back here as a position
+  const bool in = st[i].windLocked && (cmd == "CLOSE" || cmd == "0");
+  if (const char* why = moving ? holdReason(i, in ? Motion::Closing : Motion::Stopped, source) : nullptr) { err = why; return false; }
   if (cmd == "TILT") {
     // Turn the slats: a short run in the right direction, timed from tilt_ms, then Stop.
     if (!cfg[i].tiltMs) { err = "this blind has no tilt time set"; return false; }
@@ -1674,13 +1713,13 @@ void updateMotion() {
     const int target = s.pending;
     s.pending = -1;
     String err;
-    if (!moveTo(i, target, s.lastSource, err)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
+    if (!moveTo(i, target, String(s.queuedSource), err, s.left)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
   }
   for (size_t i = 0; i < blindCount; ++i) {
     BlindState& s = st[i];
     if (s.motion == Motion::Stopped) continue;
     if (now - s.lastPublishMs > 1000) s.dirty = true;
-    if (now - s.startMs < s.durMs) continue;
+    if (millis() - s.startMs < s.durMs) continue;  // not `now`: a move that began above started after it
     const int goal = s.target;
     if (s.autoStop) {
       String err;
@@ -1697,7 +1736,7 @@ void updateMotion() {
         const int next = s.after;
         s.after = -1;
         String err;
-        if (!moveTo(i, next, s.lastSource, err)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
+        if (!moveTo(i, next, String(s.queuedSource), err, s.left)) LOGW("%s: %s", cfg[i].name.c_str(), err.c_str());
       }
     }
     s.dirty = true;
@@ -1811,7 +1850,7 @@ bool runScene(const String& key, const String& source, String& err) {
   return true;
 }
 
-void automationToJson(JsonObject o) {
+void automationToJson(JsonObject o, const Scene* scenes = ::scenes, size_t sceneCount = ::sceneCount, const Schedule* schedules = ::schedules, size_t scheduleCount = ::scheduleCount) {
   if (!isnan(siteLat)) { o["latitude"] = siteLat; o["longitude"] = siteLon; }
   JsonArray sc = o["scenes"].to<JsonArray>();
   for (size_t k = 0; k < sceneCount; ++k) {
@@ -1865,7 +1904,10 @@ bool automationFromJson(JsonObjectConst o, String& err, bool checkOnly = false) 
     nextSched[nh++] = s;
   }
   if (checkOnly) {
-    if (measureJson(o) > kMaxSaved) { err = "too much to save: use fewer scenes or schedules"; return false; }
+    JsonDocument saved;
+    automationToJson(saved.to<JsonObject>(), nextScenes, ns, nextSched, nh);
+    saved["latitude"] = o["latitude"]; saved["longitude"] = o["longitude"];
+    if (measureJson(saved) > kMaxSaved) { err = "too much to save: use fewer scenes or schedules"; return false; }
     return true;
   }
   for (size_t k = 0; k < ns; ++k) scenes[k] = nextScenes[k];
@@ -2116,7 +2158,7 @@ void onSomfy(const uint8_t raw[7]) {
   }
   for (size_t i = 0; i < blindCount; ++i) {
     if (!cfg[i].somfy || !somfyFollows(i, sf.address)) continue;
-    st[i].pending = -1; st[i].after = -1;
+    if (st[i].queuedSource != "wind") st[i].pending = st[i].after = -1;
     if (!remote.listen) continue;
     switch (sf.command) {
       case somfy::Command::Up: applyOne(i, cfg[i].invert ? aok::Action::Close : aok::Action::Open, "hand_remote", false, -1); break;
@@ -2476,6 +2518,8 @@ void handleConfigGet() {
 
 void scheduleReboot(uint32_t ms = 1500) { rebootPending = true; rebootAtMs = millis() + ms; }
 
+bool backupOk(const JsonDocument& d, String& err);
+
 void handleNetworkPost() {
   if (!authed(true)) return;
   const bool viaSetupWifi = apMode && web.client().localIP() == WiFi.softAPIP();
@@ -2519,6 +2563,8 @@ void handleNetworkPost() {
     sendError("re-sync after: 0 (off) to 100 moves");
     return;
   }
+  JsonDocument same; same["network"] = d;  // what a backup can't hold isn't saved either
+  if (String err; !backupOk(same, err)) { sendError(err); return; }
   const String mqttHost = d["mqtt_host"] | net.mqttHost, mqttPass = d["mqtt_pass"] | "";
   const bool newBroker = mqttHost != net.mqttHost;
   if (newBroker && mqttHost.length() && !mqttPass.length() && net.mqttPass.length() && String(d["mqtt_user"] | net.mqttUser).length()) {
@@ -2573,6 +2619,8 @@ bool pinsFromJson(JsonObjectConst d, Pins& out, String& err) {
     x.value = d[x.key];
   }
   if (!d["mhz"].isNull()) p.mhz = d["mhz"] | 0.0f;
+  if (fabsf(p.mhz - pins.mhz) < 0.001f) p.mhz = pins.mhz;  // rounded in a backup
+  if (!memcmp(&p, &pins, sizeof(p))) { out = p; return true; }  // the bridge is running on it
   const aok::PinUse use[] = {{"SCK", p.sck, true}, {"MISO", p.miso, false}, {"MOSI", p.mosi, true}, {"CSN", p.cs, true},
     {"GDO0", p.gdo0, true}, {"GDO2", p.gdo2, false}, {"LED", p.led, true}};
   err = aok::pinsProblem(use, 7).c_str();
@@ -2603,7 +2651,11 @@ void handleRemotePost() {
   else if (action == "forget_extra") { remote.extraCount = 0; saveRemote(); LOGI("Extra remotes forgotten"); }
   else if (action == "cancel") { learnMode = false; learnExtra = false; learnStatus = "cancelled"; }
   else if (action == "forget") { for (bool& h : remote.have) h = false; remote.prefix = 0; remote.remoteId = 0; remote.seen = 0; saveRemote(); learnStatus = "idle"; LOGI("Remote forgotten"); }
-  else if (action == "save") { remoteFromJson(d["remote"].as<JsonObjectConst>()); saveRemote(); }
+  else if (action == "save") {
+    JsonDocument same; same["remote"] = d["remote"];
+    if (String err; !backupOk(same, err)) { sendError(err); return; }
+    remoteFromJson(d["remote"].as<JsonObjectConst>()); saveRemote();
+  }
   else { sendError("unknown action"); return; }
   sendOk();
 }
@@ -2836,8 +2888,7 @@ bool backupOk(const JsonDocument& d, String& err) {
 
   where = "network: ";
   const JsonObjectConst n = d["network"];
-  for (const char* k : {"hostname", "tz", "tz_name", "base_topic", "discovery_prefix"}) if (!text(n, k, 63)) return false;
-  for (const char* k : {"mqtt_host", "mqtt_user"}) if (!text(n, k, 128)) return false;
+  for (const char* k : {"hostname", "tz", "tz_name", "base_topic", "discovery_prefix", "mqtt_host", "mqtt_user"}) if (!text(n, k, 255)) return false;
   if (!text(n, "brand", 24) || !text(n, "extra_hosts", 260) || !number(n, "mqtt_port", 1, 65535) || !number(n, "resync_after", 0, 100)) return false;
   if (strpbrk(n["discovery_prefix"] | "", "+#")) { err = where + "discovery_prefix can't have + or # in it"; return false; }
   std::string hosts;
@@ -2860,19 +2911,19 @@ bool backupOk(const JsonDocument& d, String& err) {
 
   for (JsonObjectConst b : d["blinds"].as<JsonArrayConst>()) {
     where = String(b["name"] | "a blind") + ": ";
-    if (!text(b, "name", 64) || !text(b, "room", 64) || !text(b, "device_class", 32)) return false;
+    if (!text(b, "name", kMaxSaved) || !text(b, "room", kMaxSaved) || !text(b, "device_class", kMaxSaved)) return false;
     if (!number(b, "open_ms", 1000, 300000) || !number(b, "close_ms", 1000, 300000) || !number(b, "start_ms", 0, 3000) || !number(b, "tilt_ms", 0, 5000) ||
         !number(b, "favourite", -1, 100) || !number(b, "somfy_code", 0, 65535)) return false;
     if (b["presets"].size() > 4) { err = where + "up to 4 presets"; return false; }
-    for (JsonObjectConst x : b["presets"].as<JsonArrayConst>()) if (!text(x, "name", 64) || !number(x, "position", 0, 100)) return false;
+    for (JsonObjectConst x : b["presets"].as<JsonArrayConst>()) if (!text(x, "name", kMaxSaved) || !number(x, "position", 0, 100)) return false;
     if (!code(b["somfy_address"], "somfy_address", 6)) return false;
     if (b["somfy_remotes"].size() > kSomfyRemotes) { err = where + "up to 3 Somfy remotes"; return false; }
     for (JsonVariantConst c : b["somfy_remotes"].as<JsonArrayConst>()) if (!code(c, "somfy_remotes", 6)) return false;
   }
   where = "automation: ";
   const JsonObjectConst au = d["automation"];
-  for (JsonObjectConst x : au["scenes"].as<JsonArrayConst>()) if (!text(x, "name", 64)) return false;
-  for (JsonObjectConst x : au["schedules"].as<JsonArrayConst>()) if (!text(x, "target", 72) || !text(x, "action", 72)) return false;
+  for (JsonObjectConst x : au["scenes"].as<JsonArrayConst>()) if (!text(x, "name", kMaxSaved)) return false;
+  for (JsonObjectConst x : au["schedules"].as<JsonArrayConst>()) if (!text(x, "target", kMaxSaved) || !text(x, "action", kMaxSaved)) return false;
   return (d["blinds"].isNull() || blindsFromJson(d["blinds"].as<JsonArrayConst>(), err, true)) && (au.isNull() || automationFromJson(au, err, true));
 }
 

@@ -6,8 +6,11 @@
 
 namespace aok {
 
-// A lock and the wind stop every move, an open window only stops closing.
-inline bool isHeld(bool locked, bool wind, bool windowOpen, bool closing) { return locked || wind || (windowOpen && closing); }
+// A lock stops every move, an open window only stops closing. An awning held for wind can always
+// close all the way, locked or not, and do nothing else.
+inline bool isHeld(bool locked, bool wind, bool windowOpen, bool closing, bool partWay = false) {
+  return wind ? !closing || partWay : locked || (windowOpen && closing);
+}
 
 // The channels of a frame that a held blind takes out of it. Moving one blind of a locked group is
 // fine (only the group is locked), so a frame for just some of the held blind's channels keeps them.

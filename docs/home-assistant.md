@@ -77,7 +77,7 @@ actions:
 | `<base>/<blind>/lock/set` | to bridge | `ON` or `OFF` |
 | `<base>/<blind>/tilt/set` | to bridge | `0` (closed) to `100` (open). Only for blinds with a *Tilt time*. `TILT:<0-100>` on `<base>/<blind>/set` does the same |
 | `<base>/<blind>/interlock` | to bridge | `ON` while the window or door is open (the blind won't close, and stops if closing), `OFF` when shut. Send it retained |
-| `<base>/wind` | to bridge | `ON`: every *Awning* retracts and stays until `OFF`. Send it retained |
+| `<base>/wind` | to bridge | `ON`: every *Awning* retracts and stays until `OFF`; closing it all the way still works, also when it's locked. Send it retained |
 | `<base>/scene/set` | to bridge | a scene's id or name |
 | `<base>/channels/set` | to bridge | `1,3:OPEN`, `2-5:CLOSE` or `4:STOP`: any channels in one radio frame |
 | `<base>/<blind>/lock` | from bridge | `ON` or `OFF` |

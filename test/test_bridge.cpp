@@ -304,7 +304,7 @@ static void testRestore() {
   refused(swap("\"mhz\":433.92", "\"mhz\":50"), "frequency");
   refused(swap("\"rx_bw\":0", "\"rx_bw\":9000"), "bandwidth");
   refused(swap("\"mqtt_port\":1883", "\"mqtt_port\":70000"), "mqtt_port");
-  refused(swap("\"hostname\":\"aok-blinds\"", ("\"hostname\":\"" + std::string(200, 'a') + "\"").c_str()), "hostname");
+  refused(swap("\"hostname\":\"aok-blinds\"", ("\"hostname\":\"" + std::string(300, 'a') + "\"").c_str()), "hostname");
   refused(swap("\"open\":\"F42A\"", "\"open\":\"nope\""), "open isn't a valid code");
   refused(swap("\"repeats\":8", "\"repeats\":0"), "repeats");
   refused(swap("\"gap\":9790", "\"gap\":99999"), "gap");
@@ -321,6 +321,85 @@ static void testRestore() {
   fresh(); CHECK(http("POST", "/api/pins", R"({"gdo0":6})").code == 400 && !rebootPending); CHECK(http("POST", "/api/pins", R"({"mhz":433.9,"led":-1})").code == 200 && rebootPending);
 }
 
+static void testOverlaps() {
+  const auto hand = [](uint16_t mask, int button) { onPayload(aok::makePayload(remote.prefix, remote.remoteId, mask, remote.base[button])); };
+  const auto awning = [] { fresh(); cfg[C].deviceClass = "awning"; for (int k : {A, B, C, Group}) st[k].position = st[k].startPos = 0; };
+  // the wind alarm around the moment the group's own timed Stop is due
+  for (uint32_t ms = 6500; ms <= 8500; ms += 50) {
+    awning(); command(Group, "80"); run(ms); setWind(true); run(20000);
+    if (estimate(C) != 0 || st[C].motion != Motion::Stopped) { std::printf("FAIL: wind at %u ms leaves the awning at %d\n", ms, estimate(C)); ++failures; }
+  }
+  // Up on the hand remote in the pause before the awning comes in: it still comes in
+  awning(); command(C, "OPEN"); run(3000); setWind(true); run(100); hand(0b100, 0); run(20000); CHECK(estimate(C) == 0);
+  // a Stop for more than the awning, or on the hand remote, keeps the retraction; its own Stop ends it
+  for (int how = 0; how < 5; ++how) {
+    awning(); command(C, "OPEN"); run(3000); setWind(true); run(100); String e;
+    if (how == 0) command(Group, "STOP"); else if (how == 1) all("STOP"); else if (how == 2) channelCommand("3:STOP", "web", e); else if (how == 3) hand(0b100, 2); else command(C, "STOP");
+    run(20000);
+    CHECK(how == 4 ? near(estimate(C), 30) : estimate(C) == 0);
+    CHECK(command(C, "CLOSE")); run(20000); CHECK(estimate(C) == 0); CHECK(!command(C, "OPEN") && !command(C, "50"));
+  }
+  // stopped while coming in: every way of closing gets it in, locked or not; nothing brings it out
+  for (int how = 0; how < 4; ++how) {
+    awning(); st[C].position = st[C].startPos = 100; setWind(true); run(3000); command(C, "STOP"); CHECK(near(estimate(C), 70)); sent.clear(); String e;
+    st[C].locked = how & 1;
+    if (how == 0) command(C, "CLOSE"); else if (how == 1) command(Group, "CLOSE"); else if (how == 2) all("CLOSE"); else channelCommand("3:CLOSE", "web", e);
+    run(20000); CHECK(estimate(C) == 0 && moves(0b100) == 1);
+  }
+  // a part-way group move, or turning the group round, doesn't stop it on its way in
+  for (const char* cmd : {"50", "CLOSE"}) {
+    awning(); for (int k : {A, B, C, Group}) st[k].position = st[k].startPos = 100;
+    setWind(true); run(1000); command(Group, cmd); run(1000); command(Group, "OPEN"); run(20000); CHECK(estimate(C) == 0 && st[A].position == 100);
+  }
+
+  // locked while its group is moving: it stops, whatever the group does next
+  for (const char* next : {"30", "100", "0"}) {
+    fresh(); command(Group, "50"); run(2000); setLock(B, true, false); command(Group, next); run(15000);
+    if (st[B].motion != Motion::Stopped || estimate(B) < 45) { std::printf("FAIL: locked, then group to %s: ends at %d\n", next, estimate(B)); ++failures; }
+    int stops = 0; for (const Sent& s : sent) stops += s.action == aok::Action::Stop && (s.mask & 0b010); CHECK(stops >= 1);
+    CHECK(near(st[A].position, std::atoi(next)));
+  }
+
+  // turned round to a part-way position: the timed Stop comes when it's there, not at once
+  fresh(); command(A, "CLOSE"); run(3000); command(A, "90"); run(20000);
+  CHECK(sent.size() == 4 && sent[2].action == aok::Action::Open && near((sent[3].ms - sent[2].ms) / 100, 25));
+
+  // a newer move replaces an older one that was waiting
+  fresh(); command(A, "CLOSE"); run(3000); command(A, "OPEN"); all("CLOSE"); run(20000); CHECK(estimate(A) == 0);
+  fresh(); command(A, "CLOSE"); run(3000); command(A, "OPEN"); command(Group, "CLOSE"); run(20000); CHECK(estimate(A) == 0);
+  fresh(); command(A, "CLOSE"); run(3000); command(A, "OPEN"); hand(1, 1); run(20000); CHECK(estimate(A) == 0);
+  fresh(); st[A].position = st[A].startPos = -1; command(A, "30"); run(1000); command(Group, "CLOSE"); run(30000); CHECK(estimate(A) == 0);
+  fresh(); command(Group, "CLOSE"); run(3000); command(Group, "OPEN"); command(A, "CLOSE"); run(20000); CHECK(estimate(A) == 0 && estimate(B) == 100 && estimate(C) == 100);
+  fresh(); remote.repeat = true; hand(1, 0); String e; run(100); channelCommand("1:CLOSE", "web", e); run(20000); CHECK(!sent.empty() && sent.back().action == aok::Action::Close);
+}
+
+static void testOwnBackup() {
+  const auto again = [] { const std::string b = http("GET", "/api/backup").body; const Reply r = http("POST", "/api/restore", b); if (r.code != 200) std::printf("  %s\n", r.body.c_str()); return r.code == 200; };
+  std::string cjk; for (int k = 0; k < 40; ++k) cjk += "\xE5\xAF\x9D";
+  fresh(); CHECK(http("POST", "/api/blinds", "{\"blinds\":[{\"name\":\"" + cjk + "\",\"room\":\"" + cjk + "\",\"channels\":\"1\",\"favourite\":-7,\"presets\":[{\"name\":\"" + cjk + "\",\"position\":5}]}]}").code == 200); CHECK(again());
+  fresh(); CHECK(http("POST", "/api/automation", R"({"scenes":[{"name":")" + cjk + R"(","blinds":[{"id":"a","position":0}]}],"schedules":[]})").code == 200); CHECK(again());
+  // what the settings form takes, a backup takes too; what a backup refuses, the form refuses
+  fresh(); CHECK(http("POST", "/api/network", R"({"mqtt_host":")" + std::string(200, 'h') + R"(","mqtt_user":")" + std::string(200, 'u') + R"(","base_topic":")" + std::string(200, 'b') + "\"}").code == 200); CHECK(again());
+  for (const char* bad : {R"({"mqtt_port":0})", R"({"mqtt_port":70000})", R"({"discovery_prefix":"a/#"})"}) { fresh(); CHECK(http("POST", "/api/network", bad).code == 400); }
+  fresh(); CHECK(http("POST", "/api/network", "{\"hostname\":\"" + std::string(256, 'a') + "\"}").code == 400);
+  fresh(); CHECK(http("POST", "/api/remote", R"({"action":"save","remote":{"timings":{"repeats":0}}})").code == 400 && remote.timings.repeats == 8);
+  // wiring an older version let through, and the bridge is running on
+  fresh(); pins.gdo2 = pins.gdo0; pins.paDbm = 30; CHECK(again()); pins = Pins();
+}
+
+static void testUnread() {
+  // the rest of a refused request is read before the connection closes, or the browser may never see the answer
+  fresh(); for (int how = 0; how < 3; ++how) {
+    if (how == 2) cookie = "x";
+    auto s = request(how == 0 ? head("POST", "/api/command", 60000) + std::string(60000, ' ') : how == 1 ? head("POST", "/update", 5000, "multipart/form-data; boundary=x") + std::string(5000, 'x')
+                              : head("POST", "/update", 40000, "application/octet-stream") + std::string(40000, 'x'));
+    CHECK(answer(s).code == (how == 0 ? 413 : how == 1 ? 415 : 401)); CHECK(s->pos == s->in.size());
+  }
+  // but never for long
+  fresh(); { auto s = request(head("POST", "/api/command", 60000) + std::string(30000, ' ')); for (int k = 1; k < 400; ++k) s->in.push_back({fake::us + k * 50000ull, ' '});
+    const uint32_t t = millis(); CHECK(answer(s).code == 413); CHECK(millis() - t < 1500); }
+}
+
 int main() {
   listen();
   setup();
@@ -331,6 +410,9 @@ int main() {
   testCodes();
   testMqtt();
   testRestore();
+  testOverlaps();
+  testOwnBackup();
+  testUnread();
   if (failures) { std::printf("%d failed\n", failures); return 1; }
   std::printf("bridge ok\n");
   return 0;
