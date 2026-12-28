@@ -138,7 +138,8 @@ Go to *Settings → Firmware → Check for updates*. The page downloads the new 
 ## Tested with
 
 - Motolux roller blinds with an AC127-06L 6-channel remote. Learning, up, down, stop, positions, calibration and pairing to the bridge's own ID all work.
-- Not yet tested on real motors: the *All blinds* button (one frame with many channels), and remotes other than the AC127.
+- Groups work on the same blinds too (one frame with many channels), also with one blind locked or in for wind.
+- Not yet tested on real motors: remotes other than the AC127.
 
 ## Limits
 
