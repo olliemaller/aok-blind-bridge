@@ -28,6 +28,7 @@
 - The page shows a broker's name and a schedule's action as text. A made-up name on the network, or a prepared backup, could run a script in the page.
 
 ### Changed
+- **Going back to 1.10.3 after learning another hand remote:** download a backup first. 1.10.3 doesn't keep the bridge's own copy of the prefix and codes, so motors paired to the bridge's own ID can stop answering, also after updating again. Restoring the 1.12.0 backup brings the codes back.
 - `POST /update` takes the firmware file as the request body (`curl --data-binary @file -H 'Content-Type: application/octet-stream'`), not as a form. After updating, reload a page that was already open.
 - **Pairing to the bridge's own ID is no longer experimental.** The ESPHome `aok_rf.pair` stays experimental.
 
