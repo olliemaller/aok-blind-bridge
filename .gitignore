@@ -6,3 +6,13 @@ include/web_ui_gz.h
 # ESPHome build output
 esphome/.esphome/
 esphome/secrets.yaml
+
+# Secrets: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+*.p12
+secrets.yaml
