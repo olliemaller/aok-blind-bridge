@@ -3,7 +3,12 @@
 #include <string>
 
 #include "aok_drift.h"
+#include "aok_firmware.h"
+#include "aok_hold.h"
+#include "aok_request.h"
 #include "aok_hosts.h"
+#include "aok_pairing.h"
+#include "aok_pins.h"
 #include "aok_variant.h"
 
 #include <fstream>
@@ -83,7 +88,63 @@ int main() {
     CHECK(rel.str().find(line) != std::string::npos);
     CHECK(rel.str().find("cp site/firmware/aok-blind-bridge-$v" + aok::otaAsset(v).substr(16) + " site/firmware/" + aok::otaAsset(v)) != std::string::npos);
   }
+  // own remote ID: fixed offset from the hand remote's, never 0, the hand remote's or a followed one
+  auto none = [](uint8_t) { return false; };
+  CHECK(aok::pickOwnId(0x3F, none) == 0x99);
+  CHECK(aok::pickOwnId(0x3F, none) == aok::pickOwnId(0x3F, none));  // same remote, same ID after a re-pair
+  CHECK(aok::pickOwnId(0xA6, none) == 0x01);                         // wraps past 0
+  CHECK(aok::pickOwnId(0x3F, [](uint8_t id) { return id == 0x99 || id == 0x9A; }) == 0x9B);
+  // the own prefix and codes are only taken while no motor uses them
+  CHECK(aok::takeNewOwnIdentity(0) && !aok::takeNewOwnIdentity(1u << 2));
+  // held blinds: a lock and wind stop every move, an open window only closing
+  CHECK(aok::isHeld(true, false, false, false) && aok::isHeld(false, true, false, false));
+  CHECK(!aok::isHeld(false, true, false, true) && !aok::isHeld(true, true, true, true) && aok::isHeld(false, true, false, true, true));
+  CHECK(aok::isHeld(false, false, true, true) && !aok::isHeld(false, false, true, false) && !aok::isHeld(false, false, false, true));
+  CHECK(aok::heldPart(0b0111, 0b0010) == 0b0010);  // a held member of a group
+  CHECK(aok::heldPart(0b0111, 0b0111) == 0b0111);  // the same channels
+  CHECK(aok::heldPart(0b0011, 0b0110) == 0b0010);  // overlapping groups
+  CHECK(aok::heldPart(0b0010, 0b0111) == 0);       // one blind of a held group still moves
+  CHECK(aok::heldPart(0b0001, 0b0110) == 0);
+  // firmware images: this chip, this project, this board (test_bridge.cpp tries whole uploads)
+  CHECK(std::string(aok::kBuildMark) == std::string(aok::kBuildMark, aok::kBuildMarkName) + aok::otaKey() + ";");
+  const auto check = [](const std::string& marks, char chip) {
+    std::string f(64, '\0');
+    f[0] = '\xE9'; f[12] = chip; f.replace(32, 4, "\x32\x54\xCD\xAB"); f += marks;
+    aok::ImageCheck c;
+    for (char b : f) { const uint8_t u = static_cast<uint8_t>(b); c.feed(&u, 1); }
+    return c.problem(true) == nullptr;
+  };
+  CHECK(check(aok::kBuildMark, aok::kChipId) && !check(aok::kBuildMark, aok::kChipId ? 0 : 9));
+  CHECK(!check("aok-blind-bridge build:ota_x;", aok::kChipId) && !check("aok-blind-bridge build:", aok::kChipId));
+  // requests: a normal one is let through whole, a form stops before its "/", time runs out
+  const auto pass = [](const std::string& text) { aok::RequestGuard g(0); size_t n = 0; while (n < text.size() && g.take(text[n], 1)) ++n; return n; };
+  const std::string post = "POST / HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"name\":\"multipart/x & y\"}";
+  CHECK(pass(post) == post.size());
+  CHECK(pass("POST / HTTP/1.1\r\nContent-Type: multipart/form-data") == 40);
+  aok::RequestGuard slow(1000);
+  CHECK(slow.take('G', 5999) && !slow.take('E', 6001) && slow.code() == 408);
+  aok::RequestGuard up(0);
+  up.allowUpload(3, 0);
+  CHECK(up.take('a', 9000) && up.take('b', 18000) && up.take('c', 18001) && !up.take('d', 18002) && !up.refused());
+  // pins: each build's own wiring (platformio.ini) passes; flash, input-only, missing and double-used ones don't
+  const auto wiring = [](int sck, int miso, int mosi, int cs, int gdo0, int gdo2, int led) {
+    const aok::PinUse p[] = {{"SCK", sck, true}, {"MISO", miso, false}, {"MOSI", mosi, true}, {"CSN", cs, true}, {"GDO0", gdo0, true}, {"GDO2", gdo2, false}, {"LED", led, true}};
+    return aok::pinsProblem(p, 7);
+  };
+#if defined(USE_ETH)
+  CHECK(wiring(14, 35, 15, 4, 32, 33, -1).empty());
+  CHECK(!wiring(14, 35, 15, 4, 23, 33, -1).empty());  // the Ethernet chip's
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+  CHECK(wiring(12, 13, 11, 10, 14, 9, -1).empty());
+  CHECK(!wiring(12, 13, 11, 10, 30, 9, -1).empty());
+  CHECK(!wiring(18, 19, 23, 5, 12, 27, 2).empty());  // a backup from the other board
+#else
+  CHECK(wiring(18, 19, 23, 5, 12, 27, 2).empty());
+  CHECK(!wiring(18, 19, 23, 5, 34, 27, 2).empty() && wiring(18, 19, 23, 5, 12, 34, 2).empty());
+#endif
+  CHECK(!wiring(-1, 13, 11, 10, 14, 9, -1).empty() && !wiring(12, 12, 15, 4, 14, 33, -1).empty() && !wiring(1000, 13, 15, 4, 14, 33, -1).empty());
+  CHECK(aok::mhzValid(433.92f) && aok::mhzValid(868.3f) && !aok::mhzValid(0) && !aok::mhzValid(500));
   if (failures) return 1;
-  std::printf("drift, host names and OTA variants ok\n");
+  std::printf("drift, host names, OTA variants, own ID, holds, images, requests and pins ok\n");
   return 0;
 }

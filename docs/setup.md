@@ -63,7 +63,7 @@ Each measurement is saved and added to the calibration log. Do it again any time
 - **Blind brand.** Sets the name used in the title, the setup Wi-Fi and Home Assistant, for example `Motolux`.
 - **Time zone.** Set automatically from your browser the first time. It's used for log and calibration times.
 - **Admin password.** At least 8 characters. Other browsers sign in on the page's sign-in screen (from 1.10.0; before, the browser's own login pop-up with user `admin`). From 1.8.0 the page only does Wi-Fi setup until one is set: a banner on every tab asks for it, and the other buttons answer with a message saying to set it. Home Assistant and MQTT keep working either way. Firmware updates from the page need it. To change or remove it, type the current password in *Current admin password* first. **Sign out** signs this browser out.
-- **Backup.** Downloads your blinds, remote codes, pins and settings (no passwords). **Restore from file** loads them onto another board.
+- **Backup.** Downloads your blinds, remote codes, pins and settings (no passwords). **Restore from file** loads them onto another board. From 1.12.0 the whole file is checked first, and nothing changes if something in it can't be used. A backup from another kind of board has that board's wiring in it: take the `pins` part out of the file to keep the new board's own. If the backup names another MQTT broker, enter its password again.
 - **Logs.** The last 120 events: commands, remote presses, connections, calibrations and errors. Download them when reporting a problem.
 
 ## Scenes and schedules
@@ -76,7 +76,7 @@ Each measurement is saved and added to the calibration log. Do it again any time
 
 ## Remote tab extras
 
-- **Pair motors to the bridge (experimental):** gives a channel the bridge's own remote ID, so the motor keeps working from Home Assistant if the hand remote is lost. Press **P** on the hand remote once so the bridge learns it, then **Pair automatically** (the motor jogs three times). Or press P twice on the hand remote yourself and use **Pair now**.
+- **Pair motors to the bridge:** gives a channel the bridge's own remote ID, so the motor keeps working from Home Assistant if the hand remote is lost. Press **P** on the hand remote once so the bridge learns it, then **Pair automatically** (the motor jogs three times). Or press P twice on the hand remote yourself and use **Pair now**. When the motor has jogged a third time, press **It jogged**; only then does the bridge send that channel with its own ID. **Use the hand remote's ID again** changes only the bridge: the motor still knows both IDs.
 - **Repeat the hand remote:** the bridge sends every press again, for a motor at the edge of the remote's range.
 - **Frequency scan:** hold a remote button and press **Scan**. The bridge measures 433.42 to 434.42 MHz and offers to tune to where your remote is strongest.
 
